@@ -794,6 +794,7 @@ async function openMapInbox() {
                 const metaRes = await fetch("/api/sync?meta=1", {cache:"no-store"});
                 if (!metaRes.ok) throw Error("无法核对同步状态，请稍后重试");
                 const meta = await metaRes.json();
+                graphMode = meta.protocol === "graphs-v1";
                 if (meta.exists !== false && (!meta.updatedAtMs ||
                     String(meta.updatedAtMs) !== localStorage.getItem("flownotes_last_cf_sync_ts"))) {
                     throw Error("云端与本机版本不一致，已暂停添加，请先检查同步状态");
@@ -809,7 +810,8 @@ async function openMapInbox() {
         if (!openLinkedMap(id)) return;
         if (added) {
             if (!saved) tidyLayout();
-            saveGraphToStorage(false, false);
+            // Only queue a graph delta. Never replace a legacy KV library on receipt.
+            saveGraphToStorage(false, graphMode === true);
         }
         if (mapsManifest.find(m => m.id === id)?.inboxRevision) liveInbox = {id, key};
         history.replaceState(null, "", mapUrl(id));
@@ -5189,6 +5191,10 @@ function initEvents() {
 
     // 跨设备云同步弹窗 (v3.8.0 统一双引擎：Cloudflare 极速免配 + GitHub Gist 归档 + v4.1.0 时光机)
     const openGhModal = () => {
+        document.getElementById("linkedMapName").textContent = mapsManifest.find(m => m.id === activeMapId)?.title || "未命名图谱";
+        document.getElementById("inboxConnection").textContent = liveInbox?.id === activeMapId ? "自动接收新卡片" : "";
+        document.getElementById("copyCardUrl").disabled = !selectedNode;
+        document.querySelector("#ghSyncModal .modal-body").scrollTop = 0;
         refreshCfSyncModalStatus();
         if (typeof refreshBackupTimeMachineUI === "function") {
             refreshBackupTimeMachineUI();
@@ -7459,28 +7465,28 @@ async function receiveCloudSnapshot(silent) {
 async function refreshCfSyncModalStatus() {
     const statusTextEl = document.getElementById("cfCloudStatusText");
     const timeTextEl = document.getElementById("cfCloudTimeText");
-    if (!statusTextEl) return;
-
+    const badge = document.getElementById("cloudflareSyncBadge");
+    const guidance = document.getElementById("syncGuidance");
+    if (!statusTextEl || !badge || !guidance) return null;
     try {
         const res = await fetch("/api/sync?meta=1&ts=" + Date.now(), { cache: "no-store" });
-        if (res.ok) {
-            const meta = await res.json();
-            if (meta && meta.exists) {
-                const dateStr = meta.updatedAtMs ? new Date(meta.updatedAtMs).toLocaleTimeString('zh-CN', { hour12: false }) : "近期";
-                const peakText = (meta.peakNodes && meta.peakNodes > (meta.totalNodes || 0))
-                    ? ` | 🏆 历史峰值 <b>${meta.peakNodes}</b> 张`
-                    : "";
-                statusTextEl.innerHTML = `<span style="color:#10b981">🟢 云端已有备份</span> (共 <b>${meta.totalNodes || 0}</b> 张卡片 / <b>${meta.totalMaps || 1}</b> 个图谱${peakText})`;
-                if (timeTextEl) timeTextEl.textContent = `备份时间: ${dateStr}`;
-                return meta;
-            }
-        }
-        statusTextEl.innerHTML = `<span style="color:var(--text-muted)">⚪ 云端暂无备份</span> (等待电脑端首次推送)`;
-        if (timeTextEl) timeTextEl.textContent = "";
-    } catch (_) {
-        statusTextEl.innerHTML = `<span style="color:#ef4444">⚠️ 云端网络检测中</span>`;
+        if (!res.ok) throw Error("HTTP " + res.status);
+        const meta = await res.json();
+        const split = meta.protocol === "graphs-v1";
+        badge.textContent = split ? "分图同步" : "整库同步";
+        guidance.textContent = split ? "自动同步只传有变化的图谱。手动拉取会替换本机全部图谱。"
+            : "推送与拉取都会替换目标端的全部图谱。请先核对两端数据。";
+        const count = meta.peakNodes > meta.totalNodes ? ` · 历史峰值 ${meta.peakNodes} 张` : "";
+        statusTextEl.textContent = meta.exists ? `云端共 ${meta.totalMaps} 张图谱，${meta.totalNodes} 张卡片${count}` : "云端尚无备份";
+        timeTextEl.textContent = meta.updatedAtMs ? "最近同步 " + new Date(meta.updatedAtMs).toLocaleString("zh-CN",{hour12:false}) : "";
+        return meta;
+    } catch {
+        badge.textContent = "状态未知";
+        statusTextEl.textContent = "未能读取云端状态，请检查网络后重试。";
+        timeTextEl.textContent = "";
+        guidance.textContent = "手动拉取会替换本机全部图谱。";
+        return null;
     }
-    return null;
 }
 
 function downloadFullBackupJson(customPayload = null, filenamePrefix = "FlowNotes_FullBackup") {
@@ -7619,7 +7625,7 @@ async function refreshBackupTimeMachineUI() {
         row.style.cssText = "display:flex; justify-content:space-between; align-items:center; gap:8px; padding:8px 10px; border-radius:8px; background:rgba(148,163,184,0.1); border:1px solid rgba(148,163,184,0.22); flex-wrap:wrap;";
 
         const info = document.createElement("div");
-        info.style.cssText = "display:flex; flex-direction:column; gap:2px; min-width:190px; flex:1;";
+        info.style.cssText = "display:flex; flex-direction:column; gap:2px; min-width:0; flex:1 1 220px;";
         const titleLine = document.createElement("div");
         titleLine.style.cssText = "font-size:12.5px; font-weight:600; display:flex; align-items:center; gap:6px; color:var(--text-primary);";
         const tagSpan = document.createElement("span");
@@ -7639,7 +7645,7 @@ async function refreshBackupTimeMachineUI() {
         info.appendChild(timeLine);
 
         const actions = document.createElement("div");
-        actions.style.cssText = "display:flex; gap:6px; align-items:center;";
+        actions.style.cssText = "display:flex; gap:6px; flex-wrap:wrap; align-items:center;";
 
         const btnRestore = document.createElement("button");
         btnRestore.type = "button";

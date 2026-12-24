@@ -1083,9 +1083,14 @@ def run_all_tests():
             assert page.evaluate("mapsManifest.length===2 && activeMapId==='map_dental'")
             meta.clear()
             meta["exists"] = False
+            meta["protocol"] = "graphs-v1"
             page.once("dialog", lambda dialog: dialog.accept())
             page.evaluate("openMapInbox()")
             assert page.evaluate("mapsManifest.length===3 && nodes.length===2 && nodes[1].content==='notes'")
+            assert page.evaluate("ghSyncTimer!==null && !!localStorage.getItem(PENDING_CLOUD)"), "Initial D1 receipt must sync"
+            # Simulate completion, then cover local-only legacy updates in the same test.
+            page.evaluate("clearTimeout(ghSyncTimer);ghSyncTimer=syncBatchStart=null;localStorage.removeItem(PENDING_CLOUD)")
+            meta.pop("protocol")
             assert page.evaluate("allMapsMemoryCache.orig.nodes[0].content==='keep' && links.length===1")
             page.evaluate("history.replaceState(null,'','/#inbox='+'a'.repeat(64)); openMapInbox()")
             assert page.evaluate("mapsManifest.length===3")
@@ -1330,6 +1335,20 @@ def run_all_tests():
             }""")
             assert res == ["b",1,False,False,"b"], res
         run_case("Deleting the active graph does not save it back into the local cache",delete_sync)
+        def small_sync():
+            page.set_viewport_size({"width":390,"height":844})
+            page.locator("#btnTopSync").click()
+            for w,h in [(390,844),(320,568),(844,390)]:
+                page.set_viewport_size({"width":w,"height":h})
+                for selector in ("#closeGhModalBtn","#closeGhModalBtn2"):
+                    box=page.locator(selector).bounding_box()
+                    assert 0<=box["y"] and box["y"]+box["height"]<=h, (selector,box)
+                body=page.locator("#ghSyncModal .modal-body")
+                assert body.evaluate("e=>e.scrollWidth<=e.clientWidth+1")
+                page.locator("#btnDownloadFullBackupNow").scroll_into_view_if_needed()
+            page.locator("#closeGhModalBtn").click()
+            assert not page.locator("#ghSyncModal").is_visible()
+        run_case("Phone sync panel scrolls between visible close controls",small_sync)
         browser.close()
 
     httpd.shutdown()

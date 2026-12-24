@@ -22,3 +22,15 @@
 ## 验证
 
 运行 `node --test tests/*.test.mjs` 和 `python -u tests/fortress_regression.py`。本地使用 SQLite 模拟 D1。上线前用真实预览环境验证两台设备交替修改、离线恢复、超大图、同图冲突、删除确认、版本恢复及 iPad 手写。
+
+### 本地 Pages 端到端演练
+
+在 Linux 或 macOS 上安装 Node 24、Wrangler 4、Python Playwright 和 Chromium。确保 wrangler 位于 PATH 中。本次使用 Wrangler 4.177.0 验证。
+
+```sh
+python -u tests/pages_integration.py
+```
+
+脚本只复制 public、functions、lib 和 migrations 到临时目录，自行生成绑定配置和临时密钥。它用 Wrangler 的本地 KV、D1 和 Pages 运行时，不部署站点，也不读取仓库里的用户备份。前端默认加载 D3 官方 CDN，可将 D3_FILE 指向本地 d3.v7.min.js。运行结束会删除临时目录。
+
+演练从一张模拟旧图开始，验证未授权投递被拒绝、接收后自动保存、手机复制选中卡片链接、新浏览器直接打开、追加节点及拒绝过期版本。最后核对原图内容和迁移首版。测试只模拟触屏，不能替代 iOS Safari 和 Apple Pencil 实机测试。
