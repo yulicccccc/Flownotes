@@ -5114,3 +5114,11 @@ html[data-theme="dark"] .note-heading,
 body.dark-mode .note-heading {
     color: #f1f5f9;
 }
+
+/* 与画布右侧工具的 30px 间距配套，触屏无需悬停即可发现加号。 */
+@media (any-pointer: coarse) {
+    .node-quick-add-btn { opacity: 0.92; }
+    .node-quick-add-btn .quick-add-circle,
+    .node-connect-port .port-circle,
+    .node-fold-badge .fold-circle { r: 12px; }
+}
