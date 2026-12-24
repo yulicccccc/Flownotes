@@ -2421,10 +2421,13 @@ function refreshNodeStyles() {
 
         // 动态刷新折叠/展开 Badge 标志（位于卡片右侧边缘偏上）
         const descCount = getDescendantCount(d.id);
+        const touch = window.matchMedia("(any-pointer: coarse)").matches;
+        const gap = touch ? 30 : 21;
+        const toolX = halfW + (touch ? 24 : 20);
         const badge = group.select(".node-fold-badge");
         if (descCount > 0) {
             badge.style("display", "block")
-                .attr("transform", `translate(${halfW + 20}, ${-Math.min(halfH - 4, 10)})`);
+                .attr("transform", `translate(${toolX}, ${-gap})`);
             badge.select(".fold-circle")
                 .attr("r", 9)
                 .style("fill", d.collapsed ? "#ef4444" : "rgba(30, 41, 59, 0.9)")
@@ -2442,11 +2445,11 @@ function refreshNodeStyles() {
         // 右侧 + 一键建子卡按钮与 ➔ 拖拽连线手柄 (留出充足间距，绝不遮挡 .handle-e 右侧缩放拉动手柄)
         const quickAdd = group.select(".node-quick-add-btn");
         if (!quickAdd.empty()) {
-            quickAdd.attr("transform", `translate(${halfW + 20}, ${descCount > 0 ? 4 : -9})`);
+            quickAdd.attr("transform", `translate(${toolX}, ${descCount > 0 ? 0 : -gap / 2})`);
         }
         const port = group.select(".node-connect-port");
         if (!port.empty()) {
-            port.attr("transform", `translate(${halfW + 20}, ${descCount > 0 ? 21 : 9})`);
+            port.attr("transform", `translate(${toolX}, ${descCount > 0 ? gap : gap / 2})`);
         }
 
         group.classed("multi-selected", isSelected);
@@ -4008,14 +4011,25 @@ function foldNodeBranch(targetNode) {
         if (targetNode.parentId) {
             const parent = nodes.find(n => n.id === targetNode.parentId);
             if (parent) {
-                selectedNode = parent;
-                selectedNodeIds = new Set([parent.id]);
                 foldNodeBranch(parent);
             }
         }
         return;
     }
+    commitCurrentEditorToSelectedNode();
     targetNode.collapsed = true;
+    // 折叠后，键盘操作和笔记编辑都应指向可见卡片。
+    const byId = new Map(nodes.map(n => [n.id, n]));
+    if (selectedNode && !isNodeVisible(selectedNode, byId)) {
+        selectedNode = targetNode;
+        selectedNodeIds = new Set([targetNode.id]);
+        selectedLink = null;
+        renderEditor();
+    } else {
+        for (const id of selectedNodeIds) {
+            if (!isNodeVisible(byId.get(id), byId)) selectedNodeIds.delete(id);
+        }
+    }
     saveGraphToStorage();
     if (layoutMode === "tree") tidyLayout();
     else updateD3Graph();
