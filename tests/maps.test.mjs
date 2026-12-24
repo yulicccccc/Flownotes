@@ -38,3 +38,38 @@ test("isolated keys, no access to the backup namespace",async()=>{
     assert.equal((await read("0".repeat(64))).status,404);
     assert.equal((await (await read(key)).json()).nodes.length,2);
 });
+
+import { DatabaseSync } from "node:sqlite";
+import { readFileSync } from "node:fs";
+import { onRequestPatch } from "../functions/api/maps.js";
+
+test("append with revision protects edits, siblings, and simultaneous writes",async()=>{
+    const sql = new DatabaseSync(":memory:");
+    sql.exec(readFileSync(new URL("../migrations/0001_note_inbox.sql", import.meta.url),"utf8"));
+    const db = {prepare(query) {
+        const s = sql.prepare(query);
+        return {bind:(...args)=>({
+            first:async()=>s.get(...args),
+            run:async()=>({meta:s.run(...args)})
+        })};
+    }};
+    const config={...env,NOTE_DB:db};
+    const send = async()=> (await (await create(tree,token,config)).json()).url.split("#inbox=")[1];
+    const a=await send(), b=await send();
+    function append(key, id, revision=1) {
+        return onRequestPatch({env:config,request:new Request(url,{method:"PATCH",
+            headers:{"X-Map-Key":key,Authorization:"Bearer "+token},
+            body:JSON.stringify({revision,nodes:[{id,label:id,parentId:"a"}]})})});
+    }
+    const load = async key => (await onRequestGet({env:config,request:new Request(url,
+        {headers:{"X-Map-Key":key}})})).json();
+    assert.equal((await append(a,"a")).status,400);
+    const pair = await Promise.all([append(a,"c"),append(a,"d")]);
+    assert.deepEqual(pair.map(r=>r.status).sort(),[200,409]);
+    assert.equal((await append(a,"e")).status,409);
+    assert.equal((await load(a)).nodes.length,3);
+    assert.equal((await load(b)).nodes.length,2);
+    assert.equal((await append(a,"e",2)).status,200);
+    assert.equal((await load(a)).revision,3);
+    sql.close();
+});
