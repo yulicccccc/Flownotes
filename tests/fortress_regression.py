@@ -448,6 +448,52 @@ def run_all_tests():
             assert res["x1"] > 200 and res["y1"] > 220, f"Arrow detached from moved node A after undo! ({res['x1']}, {res['y1']})"
             assert res["strCoords"]["sx"] > 200 and res["strCoords"]["tx"] > 450, f"getLinkCoords shot to (0,0) on string IDs! {res['strCoords']}"
         run_case("T3.1 Arrow geometry tracks live nodes after Undo and never shoots to (0,0)", t3_1)
+        def review_map():
+            reset_app_state(page, [
+                dict(id=key, label=key, content="note " + key, parentId=parent,
+                     x=x, fx=x, y=220, fy=220)
+                for key, parent, x in [("root", None, 180), ("step", "root", 410),
+                                       ("detail", "step", 640)]
+            ], select_idx=2)
+
+        def fold_review():
+            review_map()
+            page.evaluate("""() => {
+                document.activeElement.blur();
+                foldNodeBranch(nodes[0]);
+            }""")
+            state = page.evaluate("[selectedNode.id, editorActiveNodeId, ...selectedNodeIds]")
+            assert state == ["root"] * 3, state
+            page.keyboard.press("ArrowRight")
+            assert page.evaluate("!nodes[0].collapsed && selectedNode.id === 'root'")
+            page.keyboard.press("Control+ArrowLeft")
+            assert page.evaluate("nodes[0].collapsed && nodes[2].content === 'note detail'")
+            review_map()
+            page.keyboard.press("Control+ArrowLeft")
+            assert page.evaluate("nodes[1].collapsed && selectedNode.id === 'step' && editorActiveNodeId === 'step'")
+        run_case("Fold keeps keyboard selection and editor visible", fold_review)
+
+        def touch_review():
+            session = context.new_cdp_session(page)
+            try:
+                session.send("Emulation.setTouchEmulationEnabled", {"enabled": True})
+                review_map()
+                page.wait_for_timeout(300)
+                group = page.locator(".node-group").filter(has=page.locator(".node-fold-badge:visible")).first
+                fold, add, port = [group.locator("." + name).bounding_box()
+                                   for name in ("fold-circle", "quick-add-circle", "port-circle")]
+                assert fold["y"] + fold["height"] < add["y"], (fold, add)
+                assert add["y"] + add["height"] < port["y"], (add, port)
+                point = dict(x=fold["x"] + fold["width"]/2, y=fold["y"] + fold["height"]/2)
+                for points in ([point], []):
+                    session.send("Input.dispatchTouchEvent", {"type": "touchStart" if points else "touchEnd",
+                                                              "touchPoints": points})
+                page.wait_for_function("nodes[0].collapsed && nodes.length === 3", timeout=1500)
+            finally:
+                session.send("Emulation.setTouchEmulationEnabled", {"enabled": False})
+                session.detach()
+        run_case("Touch fold, add and link controls have separate targets", touch_review)
+
 
         def t3_2():
             reset_app_state(page, [
