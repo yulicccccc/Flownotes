@@ -298,6 +298,10 @@ function commitCurrentEditorToSelectedNode() {
 }
 
 // 页面关闭/刷新/切后台时立即冲刷尚未落盘的防抖修改，确保 0 丢失
+function hasPendingMapEdits() {
+    return !!(saveDebounceTimer || pendingHistoryRecord || isTitleInputDirty || isRichEditorDirty || isMdTextareaDirty);
+}
+
 function flushPendingSave() {
     commitCurrentEditorToSelectedNode();
     if (saveDebounceTimer) {
@@ -471,11 +475,15 @@ function initPwaAndLifecycleSync() {
         });
     }
 
-    window.addEventListener("beforeunload", flushPendingSave);
-    window.addEventListener("pagehide", flushPendingSave);
+    function flushOnLeave() {
+        if (new URLSearchParams(location.search).get("map") === activeMapId && !hasPendingMapEdits()) return;
+        flushPendingSave();
+    }
+    window.addEventListener("beforeunload", flushOnLeave);
+    window.addEventListener("pagehide", flushOnLeave);
     document.addEventListener("visibilitychange", () => {
         if (document.visibilityState === "hidden") {
-            flushPendingSave();
+            flushOnLeave();
         } else if (document.visibilityState === "visible") {
             autoCheckCloudGist(true);
             autoCheckCloudSync(true);
@@ -584,6 +592,83 @@ const ONENOTE_SECTION_COLORS = [
     "#14b8a6", // 青碧
     "#84cc16"  // 浅柠檬绿
 ];
+
+// Map links resolve after IndexedDB and the initial cloud check. Navigation alone
+// must not call switchActiveMap's unconditional save of the previous map.
+function openLinkedMap(id = new URLSearchParams(location.search).get("map")) {
+    if (!id) return false;
+    if (!mapsManifest.some(m => m.id === id) || !Array.isArray(allMapsMemoryCache[id]?.nodes)) {
+        showToast("本机还没有这张图，请检查同步状态或链接");
+        return false;
+    }
+    if (hasPendingMapEdits()) flushPendingSave();
+    loadMapData(id);
+    historyStack = [];
+    historyRedoStack = [];
+    pushHistory();
+    updateD3Graph();
+    renderPositions();
+    renderAll();
+    updateCurrentMapBadge();
+    renderOrganizerUI();
+    return true;
+}
+
+function mapUrl(id) {
+    const url = new URL("/", location.origin);
+    url.searchParams.set("map", id);
+    return url.href;
+}
+
+async function openMapInbox() {
+    const key = new URLSearchParams(location.hash.slice(1)).get("inbox");
+    if (!key || !/^[a-f0-9]{64}$/.test(key)) return;
+    // A short independent identifier avoids persisting the private download key.
+    const id = "inbox_" + key.slice(0, 32);
+    const alreadySaved = () => mapsManifest.some(m => m.id === id);
+    try {
+        let added = false;
+        if (!alreadySaved()) {
+            const res = await fetch("/api/maps", { headers: { "X-Map-Key": key }, cache: "no-store" });
+            if (!res.ok) throw Error("无法读取新图，链接可能已过期，请稍后重试");
+            const tree = await res.json();
+            const metaRes = await fetch("/api/sync?meta=1", {cache:"no-store"});
+            if (!metaRes.ok) throw Error("无法核对同步状态，请稍后重试");
+            const meta = await metaRes.json();
+            if (meta.exists !== false && (!meta.updatedAtMs ||
+                String(meta.updatedAtMs) !== localStorage.getItem("flownotes_last_cf_sync_ts"))) {
+                throw Error("云端与本机版本不一致，已暂停添加，请先检查同步状态");
+            }
+            if (location.hash !== "#inbox=" + key) return;
+            if (!alreadySaved()) {
+                if (mapsManifest.some(m => !Array.isArray(allMapsMemoryCache[m.id]?.nodes))) {
+                    throw Error("本机图谱尚未完整加载，已暂停添加");
+                }
+                if (!confirm(`将《${tree.title}》的 ${tree.nodes.length} 张卡片添加为新图谱？\n保留现有图谱。之后编辑仍使用原有整库同步。`)) return;
+                if (hasPendingMapEdits()) flushPendingSave();
+                const current = mapsManifest.find(m => m.id === activeMapId);
+                const parent = current || mapsManifest[0];
+                const items = tree.nodes.map(n => ({ ...n, id: id + "_" + n.id,
+                    parentId: n.parentId === null ? null : id + "_" + n.parentId }));
+                items.sort((a,b) => Number(!!a.parentId) - Number(!!b.parentId));
+                allMapsMemoryCache[id] = { nodes: items, flowStream: [], inkStrokes: [],
+                    links: items.filter(n => n.parentId).map(n => ({source:n.parentId, target:n.id})) };
+                mapsManifest.push({id, title:tree.title, icon:"📄", notebookId:parent.notebookId,
+                    sectionId:parent.sectionId, nodeCount:items.length});
+                added = true;
+            }
+        }
+        if (!openLinkedMap(id)) return;
+        if (added) {
+            tidyLayout();
+            saveGraphToStorage(false, false);
+            requestAnimationFrame(fitCanvasToAllNodes);
+        }
+        history.replaceState(null, "", mapUrl(id));
+    } catch (err) {
+        showToast(err.message);
+    }
+}
 
 function initStorage() {
     // 1. 初始化笔记本 Manifest (Tier 1)
@@ -766,10 +851,14 @@ function initStorage() {
                     autoHealWipedExcalidrawMaps();
                 }
             };
-            runPostHydrationSync();
+            runPostHydrationSync().finally(() => {
+                if (location.hash.startsWith("#inbox=")) openMapInbox();
+                else openLinkedMap();
+            });
         }
     }).catch(() => {
         isStorageHydrated = true;
+        openLinkedMap();
     });
 }
 
@@ -810,7 +899,7 @@ function loadMapData(mapId) {
     else selectedNodeIds = new Set();
 }
 
-function saveGraphToStorage(recordHistory = true) {
+function saveGraphToStorage(recordHistory = true, sync = true) {
     if (recordHistory) pushHistory();
 
     // 防护：IndexedDB 异步加载尚未完成时若画布仍是临时默认兜底数据，严禁覆盖持久化存储或触发云端推送
@@ -870,7 +959,7 @@ function saveGraphToStorage(recordHistory = true) {
 
     updateCurrentMapBadge();
     renderOrganizerUI();
-    triggerAutoGhSync();
+    if (sync) triggerAutoGhSync();
 }
 
 function saveFlowsToStorage() {
@@ -4975,6 +5064,16 @@ function initEvents() {
     const btnQuickSync = document.getElementById("btn-sync");
     if (btnQuickSync) btnQuickSync.addEventListener("click", () => pushToCloudSync(false));
 
+    document.getElementById("copyMapUrl")?.addEventListener("click", async () => {
+        const url = mapUrl(activeMapId);
+        try {
+            await navigator.clipboard.writeText(url);
+            showToast("已复制图谱链接，仅可在已有这张图的设备打开");
+        } catch { prompt("复制当前图谱链接", url); }
+    });
+    window.addEventListener("hashchange", () => {
+        if (isStorageHydrated && location.hash.startsWith("#inbox=")) openMapInbox();
+    });
     const btnQuickPull = document.getElementById("btn-pull");
     if (btnQuickPull) btnQuickPull.addEventListener("click", () => pullFromCloudSync(false));
 
@@ -8487,6 +8586,7 @@ function switchActiveMap(mapId) {
         safeLocalStorageSet(`flownotes_map_data_${activeMapId}`, JSON.stringify(currentData));
     }
 
+    if (new URLSearchParams(location.search).has("map")) history.replaceState(null, "", mapUrl(mapId));
     // 加载新图谱（并重置图谱专属撤销历史栈，杜绝在图谱 B 按 Ctrl+Z 误还原图谱 A！）
     loadMapData(mapId);
     historyStack = [];

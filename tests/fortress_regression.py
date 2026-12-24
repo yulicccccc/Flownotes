@@ -996,6 +996,49 @@ def run_all_tests():
             assert res["hasPeakInTm"], f"Time-Machine UI missing expected snapshots: {res}"
         run_case("T5.2 Local IndexedDB Peak/History Ring, 409 shrink circuit breaker & Time-Machine UI", t5_2)
 
+        def map_links():
+            page.evaluate("""() => {
+                mapsManifest = [{id:'orig',title:'Original'}, {id:'map_dental',title:'Dental'}];
+                allMapsMemoryCache = Object.fromEntries(mapsManifest.map(m => [m.id, {
+                    nodes:[{id:m.id,label:m.title,content:'keep'}],links:[],inkStrokes:[],flowStream:[]
+                }]));
+                loadMapData('orig');
+                history.replaceState(null,'','/?map=map_dental');
+            }""")
+            assert page.evaluate("openLinkedMap()")
+            assert page.evaluate("activeMapId === 'map_dental' && editorActiveNodeId === 'map_dental'")
+            assert page.evaluate("!openLinkedMap('missing') && activeMapId === 'map_dental'")
+            assert page.evaluate("allMapsMemoryCache.orig.nodes[0].content === 'keep'")
+            page.evaluate("history.replaceState(null,'','/')")
+        run_case("Map URL opens the requested map without replacing its neighbors", map_links)
+
+        def inbox():
+            meta = {"exists": True, "updatedAtMs": 987654321}
+            page.route("**/api/sync?meta=1", lambda r: r.fulfill(json=meta))
+            page.route("**/api/maps", lambda r: r.fulfill(json={
+                "title":"Study","nodes":[{"id":"root","label":"A","parentId":None,"content":""},
+                                         {"id":"child","label":"B","parentId":"root","content":"notes"}]}))
+            page.evaluate("""async () => {
+                const key = 'a'.repeat(64);
+                history.replaceState(null,'','/#inbox='+key);
+                await openMapInbox();
+            }""")
+            assert page.evaluate("mapsManifest.length===2 && activeMapId==='map_dental'")
+            meta.clear()
+            meta["exists"] = False
+            page.once("dialog", lambda dialog: dialog.accept())
+            page.evaluate("openMapInbox()")
+            assert page.evaluate("mapsManifest.length===3 && nodes.length===2 && nodes[1].content==='notes'")
+            assert page.evaluate("allMapsMemoryCache.orig.nodes[0].content==='keep' && links.length===1")
+            page.evaluate("history.replaceState(null,'','/#inbox='+'a'.repeat(64)); openMapInbox()")
+            assert page.evaluate("mapsManifest.length===3")
+            page.goto(f"http://127.0.0.1:{PORT}/?map=orig", wait_until="domcontentloaded")
+            page.wait_for_function("isStorageHydrated && activeMapId === 'orig'", timeout=5000)
+            assert page.evaluate("mapsManifest.length===3 && nodes[0].content==='keep'")
+            page.unroute("**/api/maps")
+            page.unroute("**/api/sync?meta=1")
+        run_case("New map link adds one independent tree and reopens without duplicates", inbox)
+
         browser.close()
 
     httpd.shutdown()
