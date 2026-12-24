@@ -59,6 +59,9 @@ export async function onRequestGet({ request, env }) {
     if (!key || !/^[a-f0-9]{64}$/.test(key)) return reply({}, 400);
     if (env.NOTE_DB) {
         const row = await readTree(env.NOTE_DB, key);
+        if (row && String(row.revision) === request.headers.get("X-Map-Revision")) {
+            return new Response(null, {status:204, headers:{"Cache-Control":"no-store"}});
+        }
         if (row) return reply({ ...JSON.parse(row.tree), revision:row.revision });
     }
     const tree = await env.FLOWNOTES_CLIPBOARD?.get("inbox:" + key);

@@ -955,7 +955,6 @@ def run_all_tests():
                 const ring = await FlowNotesIDB.get("flownotes_local_history_ring");
 
                 // 1) Test 409 shrink guard handling when silent push hits 409 from server
-                lastCloudflareSyncTimestamp = 0;
                 _lastPushShrinkPromptKey = "";
                 localStorage.setItem("flownotes_last_cf_sync_ts", "111");
                 const push409Result = await pushToCloudSync(true);
@@ -1004,6 +1003,11 @@ def run_all_tests():
 
         def map_links():
             page.evaluate("""() => {
+                // Start the link tests with an independent workspace after T5.2 cancelled a push.
+                clearTimeout(ghSyncTimer);
+                ghSyncTimer = syncBatchStart = null;
+                retryAfter = 0;
+                localStorage.removeItem(PENDING_CLOUD);
                 mapsManifest = [{id:'orig',title:'Original'}, {id:'map_dental',title:'Dental'}];
                 allMapsMemoryCache = Object.fromEntries(mapsManifest.map(m => [m.id, {
                     nodes:[{id:m.id,label:m.title,content:'keep'}],links:[],inkStrokes:[],flowStream:[]
@@ -1046,6 +1050,15 @@ def run_all_tests():
             page.evaluate("history.replaceState(null,'','/#inbox='+'a'.repeat(64)); openMapInbox()")
             assert page.evaluate("nodes.length===3 && nodes[1].content==='local edit' && nodes[2].content==='added'")
             assert page.evaluate("allMapsMemoryCache.orig.nodes[0].content==='keep'")
+            tree["revision"] = 3
+            tree["nodes"].append({"id":"live","label":"Live","parentId":"root","content":"next"})
+            page.evaluate("focusOnNode(nodes[1]);isInkDrawMode=true;pollInbox()")
+            assert page.evaluate("nodes.length===3")
+            page.evaluate("isInkDrawMode=false;pollInbox()")
+            assert page.evaluate("nodes.length===4 && selectedNode===nodes[1] && selectedNode.content==='local edit'"), page.evaluate("[nodes.length,localSyncBusy(),!!liveInbox,selectedNode.id,document.activeElement.id,localStorage.getItem(PENDING_CLOUD)]")
+            assert page.evaluate("links.length===3 && editorActiveNodeId===nodes[1].id")
+            page.evaluate("pollInbox()")
+            assert page.evaluate("nodes.length===4 && allMapsMemoryCache.orig.nodes.length===1")
             url = page.evaluate("mapUrl(activeMapId,nodes[2].id)")
             page.goto(url,wait_until="domcontentloaded")
             page.wait_for_function("isStorageHydrated && selectedNode?.content==='added'",timeout=6000)
@@ -1079,6 +1092,108 @@ def run_all_tests():
             assert page.evaluate("!openLinkedMap() && selectedNode.id==='step'")
             page.evaluate("history.replaceState(null,'','/')")
         run_case("Same titles, rename, card inside folded branch and unknown note", note_links)
+
+        def sync_threshold():
+            res = page.evaluate("""async () => {
+                const original = window.confirm;
+                const originalFetch = window.fetch;
+                const prompts = [];
+                const make = ids => ({mapsManifest:[{id:"s"}],activeMapId:"s",
+                    allMapsData:{s:{nodes:ids.map(id=>({id,label:id})),links:[]}}});
+                const ids = Array.from({length:30}, (_,i)=>'s'+i);
+                const local = make(ids);
+                mapsManifest=local.mapsManifest;
+                allMapsMemoryCache=local.allMapsData;
+                loadMapData("s");
+                window.confirm = msg => {prompts.push(msg);return false;};
+                const remote = make(ids.slice(10).concat(ids.map(x=>"new"+x)));
+                window.fetch = async () => Response.json(remote);
+                try {
+                    const pulled=await pullFromCloudSync(false);
+                    return [pulled,prompts.length,nodes.length,nodes[0].id];
+                } finally { window.confirm=original; window.fetch=originalFetch; }
+            }""")
+            assert res == [False,1,30,"s0"], res
+        run_case("Pull asks before losing ten originals despite net growth", sync_threshold)
+
+        def reviewed_sync():
+            res = page.evaluate("""async () => {
+                const originalFetch = window.fetch, originalConfirm = window.confirm;
+                const submitted = [];
+                const decision = {error:"CLOUD_SHRINK_PROTECTED", existingNodes:40, incomingNodes:30,
+                                  removedNodes:10,addedNodes:0,confirmation:"only-this-snapshot"};
+                let asked = 0;
+                window.confirm = () => {asked++; return true;};
+                window.fetch = async (url,init) => {
+                    if (init?.method !== "POST") return Response.json({});
+                    submitted.push(JSON.parse(init.body));
+                    if (submitted.length===1) {
+                        nodes[0].label="later edit";
+                        return Response.json(decision,{status:409});
+                    }
+                    return Response.json({success:true});
+                };
+                try {
+                    const ok = await pushToCloudSync(false);
+                    const reviewed = submitted[1];
+                    const token = reviewed.confirmation;
+                    delete reviewed.confirmation;
+                    return [ok, asked, submitted.length, token, JSON.stringify(reviewed)===JSON.stringify(submitted[0])];
+                } finally { window.fetch=originalFetch;window.confirm=originalConfirm; }
+            }""")
+            assert res == [True,1,2,"only-this-snapshot",True], res
+        run_case("Confirmation retries only the reviewed snapshot, not subsequent edits", reviewed_sync)
+
+        def ink_and_retry():
+            result = page.evaluate("""async () => {
+                const send = window.fetch;
+                const originalConfirm = window.confirm;
+                const calls = [];
+                clearTimeout(ghSyncTimer);
+                ghSyncTimer=null;
+                syncBatchStart=null;
+                retryAfter=0;
+                try {
+                    window.fetch = async (url,init) => {
+                        if(init?.method !== 'POST') return Response.json({});
+                        calls.push(JSON.parse(init.body));
+                        if(calls.length===1) throw new TypeError('offline');
+                        return Response.json({ok:true});
+                    };
+                    isInkDrawMode = true;
+                    const inkBlocked = localSyncBusy();
+                    isInkDrawMode = false;
+                    await pushToCloudSync(true);
+                    const dirty = localStorage.getItem("flownotes_pending_cf");
+                    window.dispatchEvent(new Event("online"));
+                    await new Promise(r=>setTimeout(r,100));
+                    return [inkBlocked,!!dirty,calls.length,localStorage.getItem("flownotes_pending_cf")];
+                } finally {window.fetch=send;window.confirm=originalConfirm;isInkDrawMode=false;}
+            }""")
+            assert result == [True,True,2,None], result
+        run_case("Drawing blocks background pulls and online resumes an interrupted push", ink_and_retry)
+
+        def sync_clock():
+            res = page.evaluate("""() => {
+                const previous = window.setTimeout, clear = window.clearTimeout, now = Date.now;
+                clear(ghSyncTimer);
+                ghSyncTimer = null;
+                let time = 100000, deadline;
+                window.setTimeout = (fn,delay) => { deadline=time+delay; return 777; };
+                window.clearTimeout = () => {};
+                Date.now = () => time;
+                try {
+                    triggerAutoGhSync();
+                    const first = deadline;
+                    for(let i=0;i<19;i++){ time+=500; triggerAutoGhSync(); }
+                    return [first,deadline];
+                } finally {
+                    ghSyncTimer=null;
+                    window.setTimeout=previous;window.clearTimeout=clear;Date.now=now;
+                }
+            }""")
+            assert res[0] <= 102000 and res[1] <= 110000, res
+        run_case("Edits sync after a pause and cannot defer the batch beyond 10s", sync_clock)
 
         browser.close()
 
