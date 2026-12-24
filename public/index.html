@@ -8,12 +8,12 @@
     <meta name="theme-color" content="#f8fafc">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-    <link rel="manifest" href="manifest.json">
+    <link rel="manifest" href="/manifest.json">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Outfit:wght@400;600;700;800&family=Fira+Code:wght@400;500&display=swap" rel="stylesheet">
     <script src="https://d3js.org/d3.v7.min.js"></script>
-    <link rel="stylesheet" href="index.css?v=3.9.11">
+    <link rel="stylesheet" href="/index.css?v=3.9.11">
     <script>
         try {
             const savedTheme = localStorage.getItem("flownotes_theme") || "light";
@@ -639,6 +639,8 @@
                     <p style="font-size:13px; color:var(--text-secondary); line-height:1.5; margin:0 0 12px 0;">
                         基于 Cloudflare 全球边缘通道，<b>完全免输入 GitHub Token</b>。电脑上一键推送，iPad 上一键拉取，瞬间互通全部图谱、笔记本、番茄证据与卡片！
                     </p>
+                    <button class="btn btn-secondary" id="copyMapUrl" style="margin-bottom:12px">🔗 复制当前图谱链接</button>
+                    <button class="btn btn-secondary" id="copyCardUrl" style="margin-bottom:12px">🔗 复制选中卡片链接</button>
                     <div id="cloudflareSyncStatus" style="font-size:12.5px; background:rgba(0,0,0,0.22); padding:10px 14px; border-radius:8px; margin-bottom:14px; border:1px solid rgba(255,255,255,0.06); display:flex; justify-content:space-between; align-items:center;">
                         <span>云端状态：<b id="cfCloudStatusText">检测中...</b></span>
                         <small id="cfCloudTimeText" style="color:var(--text-muted);"></small>
@@ -942,6 +944,6 @@
 
     <div class="toast" id="toast">保存成功</div>
 
-    <script src="app.js?v=3.9.11"></script>
+    <script src="/app.js?v=3.9.11"></script>
 </body>
 </html>

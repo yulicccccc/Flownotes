@@ -27,6 +27,12 @@ class QuietHandler(http.server.SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=PUBLIC_DIR, **kwargs)
 
+    def do_GET(self):
+        # Match Cloudflare Pages' SPA fallback for directly opened map links.
+        if self.path.startswith("/note/"):
+            self.path = "/index.html"
+        super().do_GET()
+
     def log_message(self, format, *args):
         pass
 
@@ -995,6 +1001,84 @@ def run_all_tests():
             assert res["demoBlocked"] is False, f"Default demo guard failed: {res}"
             assert res["hasPeakInTm"], f"Time-Machine UI missing expected snapshots: {res}"
         run_case("T5.2 Local IndexedDB Peak/History Ring, 409 shrink circuit breaker & Time-Machine UI", t5_2)
+
+        def map_links():
+            page.evaluate("""() => {
+                mapsManifest = [{id:'orig',title:'Original'}, {id:'map_dental',title:'Dental'}];
+                allMapsMemoryCache = Object.fromEntries(mapsManifest.map(m => [m.id, {
+                    nodes:[{id:m.id,label:m.title,content:'keep'}],links:[],inkStrokes:[],flowStream:[]
+                }]));
+                loadMapData('orig');
+                history.replaceState(null,'','/?map=map_dental');
+            }""")
+            assert page.evaluate("openLinkedMap()")
+            assert page.evaluate("activeMapId === 'map_dental' && editorActiveNodeId === 'map_dental'")
+            assert page.evaluate("!openLinkedMap('missing') && activeMapId === 'map_dental'")
+            assert page.evaluate("allMapsMemoryCache.orig.nodes[0].content === 'keep'")
+            page.evaluate("history.replaceState(null,'','/')")
+        run_case("Map URL opens the requested map without replacing its neighbors", map_links)
+
+        def inbox():
+            meta = {"exists": True, "updatedAtMs": 987654321}
+            page.route("**/api/sync?meta=1", lambda r: r.fulfill(json=meta))
+            tree = {"title":"Study","revision":1,"nodes":[
+                {"id":"root","label":"A","parentId":None,"content":""},
+                {"id":"child","label":"B","parentId":"root","content":"notes"}]}
+            page.route("**/api/maps", lambda r: r.fulfill(json=tree))
+            page.evaluate("""async () => {
+                const key = 'a'.repeat(64);
+                history.replaceState(null,'','/#inbox='+key);
+                await openMapInbox();
+            }""")
+            assert page.evaluate("mapsManifest.length===2 && activeMapId==='map_dental'")
+            meta.clear()
+            meta["exists"] = False
+            page.once("dialog", lambda dialog: dialog.accept())
+            page.evaluate("openMapInbox()")
+            assert page.evaluate("mapsManifest.length===3 && nodes.length===2 && nodes[1].content==='notes'")
+            assert page.evaluate("allMapsMemoryCache.orig.nodes[0].content==='keep' && links.length===1")
+            page.evaluate("history.replaceState(null,'','/#inbox='+'a'.repeat(64)); openMapInbox()")
+            assert page.evaluate("mapsManifest.length===3")
+            page.evaluate("nodes[1].content='local edit';saveGraphToStorage(false,false)")
+            tree["revision"] = 2
+            tree["nodes"].append({"id":"new","label":"New","parentId":"child","content":"added"})
+            page.once("dialog", lambda dialog: dialog.accept())
+            page.evaluate("history.replaceState(null,'','/#inbox='+'a'.repeat(64)); openMapInbox()")
+            assert page.evaluate("nodes.length===3 && nodes[1].content==='local edit' && nodes[2].content==='added'")
+            assert page.evaluate("allMapsMemoryCache.orig.nodes[0].content==='keep'")
+            url = page.evaluate("mapUrl(activeMapId,nodes[2].id)")
+            page.goto(url,wait_until="domcontentloaded")
+            page.wait_for_function("isStorageHydrated && selectedNode?.content==='added'",timeout=6000)
+            page.goto(f"http://127.0.0.1:{PORT}/?map=orig", wait_until="domcontentloaded")
+            page.wait_for_function("isStorageHydrated && activeMapId === 'orig'", timeout=5000)
+            assert page.evaluate("mapsManifest.length===3 && nodes[0].content==='keep'")
+            page.unroute("**/api/maps")
+            page.unroute("**/api/sync?meta=1")
+        run_case("New map link adds one independent tree and reopens without duplicates", inbox)
+
+        def note_links():
+            page.evaluate("""() => {
+                mapsManifest = ['map_1750000000000','map_1750000000001'].map(id => ({id,title:'牙贴面'}));
+                allMapsMemoryCache = Object.fromEntries(mapsManifest.map(m => [m.id, {
+                    nodes:[{id:'root',label:'总览',collapsed:true},{id:'step',parentId:'root',label:'材料',content:'保留'}],
+                    links:[{source:'root',target:'step'}],inkStrokes:[],flowStream:[]
+                }]));
+                loadMapData(mapsManifest[0].id);
+            }""")
+            url, other, card = page.evaluate("[mapUrl(activeMapId),mapUrl(mapsManifest[1].id),mapUrl(activeMapId,'step')]")
+            assert url != other and '2025-06-15' in url and '%' not in url, url
+            assert card != url and '/card/' in card
+            page.evaluate("""url => {
+                mapsManifest[0].title = '改名';
+                loadMapData(mapsManifest[1].id);
+                history.replaceState(null, '', url);
+            }""", card)
+            assert page.evaluate("openLinkedMap() && activeMapId===mapsManifest[0].id")
+            assert page.evaluate("selectedNode.id==='step' && editorActiveNodeId==='step' && !nodes[0].collapsed")
+            page.evaluate("history.replaceState(null,'','/note/unknown')")
+            assert page.evaluate("!openLinkedMap() && selectedNode.id==='step'")
+            page.evaluate("history.replaceState(null,'','/')")
+        run_case("Same titles, rename, card inside folded branch and unknown note", note_links)
 
         browser.close()
 
