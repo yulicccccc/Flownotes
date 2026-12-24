@@ -32,3 +32,7 @@ Before modifying ANY code in this repository, every agent MUST obey these non-ne
    - Inline regexes (`==`, `**`, `*`, `~~`, `` ` ``) MUST NEVER span across `\n` / block elements.
    - `serializeCardLabelFromHTML()` MUST compose bold, italic, underline, strike, code, color, highlight, and handwriting cumulatively without early returns.
    - Do NOT put `!important` on `mark`'s `background-color` or `color` in `public/index.css`.
+
+## 5. Codex 与 Agy 协作
+
+开工和交接前阅读 [协作说明](HANDOFF.md)，核对远端分支、未合并 PR 和当前任务范围。
