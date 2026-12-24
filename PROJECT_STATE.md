@@ -1,5 +1,9 @@
 # Project State: FlowNotes (v4.1.0)
 
+## 集成分支（未上线）
+
+`codex/integration` 汇合交接文档、触控与折叠、图谱网址、Muse 投递和可选分图同步。当前生产分支未变。先看 PER_MAP_SYNC.md、SYNC.md 和 MAP_LINKS.md。D1 模式需要独立绑定与迁移，默认关闭。
+
 ## Current Version & Status
 - **Current Version**: `v4.1.0`
 - **Permanent Quality Gate**: `python -u tests/fortress_regression.py` (32/32 Playwright Chromium tests passing, enforced via `AGENTS.md`)

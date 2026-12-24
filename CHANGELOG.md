@@ -2,6 +2,14 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/) 规范与 [Semantic Versioning](https://semver.org/lang/zh-CN/) 语义化版本号。
 
+## 未发布
+
+- 图谱和卡片可复制独立链接，打开卡片时自动展开所属分支。
+- 修正折叠后选中隐藏卡片的问题，分开触屏操作区，手机同步面板可滚动。
+- 支持新图投递、追加分支、重连补传和按卡片编号检测删除。
+- 可选 D1 分图同步。确认接收新图后自动入队，旧版 KV 模式仍只保存在本机。
+- 增加本地 Cloudflare Pages 集成演练，详见 PER_MAP_SYNC.md。
+
 ## 🚀 [v4.1.0] - 2026-11-23
 
 ### 🛡️ 永不丢笔记多层级保险库、超 5MB IndexedDB 恢复修复与云端/本机时光机引擎 (Ironclad Multi-Layer Backup Vault & Zero-Data-Loss Engine)

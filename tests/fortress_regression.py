@@ -27,6 +27,12 @@ class QuietHandler(http.server.SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=PUBLIC_DIR, **kwargs)
 
+    def do_GET(self):
+        # Match Cloudflare Pages' SPA fallback for directly opened map links.
+        if self.path.startswith("/note/"):
+            self.path = "/index.html"
+        super().do_GET()
+
     def log_message(self, format, *args):
         pass
 
@@ -442,6 +448,52 @@ def run_all_tests():
             assert res["x1"] > 200 and res["y1"] > 220, f"Arrow detached from moved node A after undo! ({res['x1']}, {res['y1']})"
             assert res["strCoords"]["sx"] > 200 and res["strCoords"]["tx"] > 450, f"getLinkCoords shot to (0,0) on string IDs! {res['strCoords']}"
         run_case("T3.1 Arrow geometry tracks live nodes after Undo and never shoots to (0,0)", t3_1)
+        def review_map():
+            reset_app_state(page, [
+                dict(id=key, label=key, content="note " + key, parentId=parent,
+                     x=x, fx=x, y=220, fy=220)
+                for key, parent, x in [("root", None, 180), ("step", "root", 410),
+                                       ("detail", "step", 640)]
+            ], select_idx=2)
+
+        def fold_review():
+            review_map()
+            page.evaluate("""() => {
+                document.activeElement.blur();
+                foldNodeBranch(nodes[0]);
+            }""")
+            state = page.evaluate("[selectedNode.id, editorActiveNodeId, ...selectedNodeIds]")
+            assert state == ["root"] * 3, state
+            page.keyboard.press("ArrowRight")
+            assert page.evaluate("!nodes[0].collapsed && selectedNode.id === 'root'")
+            page.keyboard.press("Control+ArrowLeft")
+            assert page.evaluate("nodes[0].collapsed && nodes[2].content === 'note detail'")
+            review_map()
+            page.keyboard.press("Control+ArrowLeft")
+            assert page.evaluate("nodes[1].collapsed && selectedNode.id === 'step' && editorActiveNodeId === 'step'")
+        run_case("Fold keeps keyboard selection and editor visible", fold_review)
+
+        def touch_review():
+            session = context.new_cdp_session(page)
+            try:
+                session.send("Emulation.setTouchEmulationEnabled", {"enabled": True})
+                review_map()
+                page.wait_for_timeout(300)
+                group = page.locator(".node-group").filter(has=page.locator(".node-fold-badge:visible")).first
+                fold, add, port = [group.locator("." + name).bounding_box()
+                                   for name in ("fold-circle", "quick-add-circle", "port-circle")]
+                assert fold["y"] + fold["height"] < add["y"], (fold, add)
+                assert add["y"] + add["height"] < port["y"], (add, port)
+                point = dict(x=fold["x"] + fold["width"]/2, y=fold["y"] + fold["height"]/2)
+                for points in ([point], []):
+                    session.send("Input.dispatchTouchEvent", {"type": "touchStart" if points else "touchEnd",
+                                                              "touchPoints": points})
+                page.wait_for_function("nodes[0].collapsed && nodes.length === 3", timeout=1500)
+            finally:
+                session.send("Emulation.setTouchEmulationEnabled", {"enabled": False})
+                session.detach()
+        run_case("Touch fold, add and link controls have separate targets", touch_review)
+
 
         def t3_2():
             reset_app_state(page, [
@@ -949,7 +1001,6 @@ def run_all_tests():
                 const ring = await FlowNotesIDB.get("flownotes_local_history_ring");
 
                 // 1) Test 409 shrink guard handling when silent push hits 409 from server
-                lastCloudflareSyncTimestamp = 0;
                 _lastPushShrinkPromptKey = "";
                 localStorage.setItem("flownotes_last_cf_sync_ts", "111");
                 const push409Result = await pushToCloudSync(true);
@@ -996,6 +1047,308 @@ def run_all_tests():
             assert res["hasPeakInTm"], f"Time-Machine UI missing expected snapshots: {res}"
         run_case("T5.2 Local IndexedDB Peak/History Ring, 409 shrink circuit breaker & Time-Machine UI", t5_2)
 
+        def map_links():
+            page.evaluate("""() => {
+                // Start the link tests with an independent workspace after T5.2 cancelled a push.
+                clearTimeout(ghSyncTimer);
+                ghSyncTimer = syncBatchStart = null;
+                retryAfter = 0;
+                localStorage.removeItem(PENDING_CLOUD);
+                mapsManifest = [{id:'orig',title:'Original'}, {id:'map_dental',title:'Dental'}];
+                allMapsMemoryCache = Object.fromEntries(mapsManifest.map(m => [m.id, {
+                    nodes:[{id:m.id,label:m.title,content:'keep'}],links:[],inkStrokes:[],flowStream:[]
+                }]));
+                loadMapData('orig');
+                history.replaceState(null,'','/?map=map_dental');
+            }""")
+            assert page.evaluate("openLinkedMap()")
+            assert page.evaluate("activeMapId === 'map_dental' && editorActiveNodeId === 'map_dental'")
+            assert page.evaluate("!openLinkedMap('missing') && activeMapId === 'map_dental'")
+            assert page.evaluate("allMapsMemoryCache.orig.nodes[0].content === 'keep'")
+            page.evaluate("history.replaceState(null,'','/')")
+        run_case("Map URL opens the requested map without replacing its neighbors", map_links)
+
+        def inbox():
+            meta = {"exists": True, "updatedAtMs": 987654321}
+            page.route("**/api/sync?meta=1", lambda r: r.fulfill(json=meta))
+            tree = {"title":"Study","revision":1,"nodes":[
+                {"id":"root","label":"A","parentId":None,"content":""},
+                {"id":"child","label":"B","parentId":"root","content":"notes"}]}
+            page.route("**/api/maps", lambda r: r.fulfill(json=tree))
+            page.evaluate("""async () => {
+                const key = 'a'.repeat(64);
+                history.replaceState(null,'','/#inbox='+key);
+                await openMapInbox();
+            }""")
+            assert page.evaluate("mapsManifest.length===2 && activeMapId==='map_dental'")
+            meta.clear()
+            meta["exists"] = False
+            meta["protocol"] = "graphs-v1"
+            page.once("dialog", lambda dialog: dialog.accept())
+            page.evaluate("openMapInbox()")
+            assert page.evaluate("mapsManifest.length===3 && nodes.length===2 && nodes[1].content==='notes'")
+            assert page.evaluate("ghSyncTimer!==null && !!localStorage.getItem(PENDING_CLOUD)"), "Initial D1 receipt must sync"
+            # Simulate completion, then cover local-only legacy updates in the same test.
+            page.evaluate("clearTimeout(ghSyncTimer);ghSyncTimer=syncBatchStart=null;localStorage.removeItem(PENDING_CLOUD)")
+            meta.pop("protocol")
+            assert page.evaluate("allMapsMemoryCache.orig.nodes[0].content==='keep' && links.length===1")
+            page.evaluate("history.replaceState(null,'','/#inbox='+'a'.repeat(64)); openMapInbox()")
+            assert page.evaluate("mapsManifest.length===3")
+            page.evaluate("nodes[1].content='local edit';saveGraphToStorage(false,false)")
+            tree["revision"] = 2
+            tree["nodes"].append({"id":"new","label":"New","parentId":"child","content":"added"})
+            page.once("dialog", lambda dialog: dialog.accept())
+            page.evaluate("history.replaceState(null,'','/#inbox='+'a'.repeat(64)); openMapInbox()")
+            assert page.evaluate("nodes.length===3 && nodes[1].content==='local edit' && nodes[2].content==='added'")
+            assert page.evaluate("allMapsMemoryCache.orig.nodes[0].content==='keep'")
+            tree["revision"] = 3
+            tree["nodes"].append({"id":"live","label":"Live","parentId":"root","content":"next"})
+            page.evaluate("focusOnNode(nodes[1]);isInkDrawMode=true;pollInbox()")
+            assert page.evaluate("nodes.length===3")
+            page.evaluate("isInkDrawMode=false;pollInbox()")
+            assert page.evaluate("nodes.length===4 && selectedNode===nodes[1] && selectedNode.content==='local edit'"), page.evaluate("[nodes.length,localSyncBusy(),!!liveInbox,selectedNode.id,document.activeElement.id,localStorage.getItem(PENDING_CLOUD)]")
+            assert page.evaluate("links.length===3 && editorActiveNodeId===nodes[1].id")
+            page.evaluate("pollInbox()")
+            assert page.evaluate("nodes.length===4 && allMapsMemoryCache.orig.nodes.length===1")
+            url = page.evaluate("mapUrl(activeMapId,nodes[2].id)")
+            page.goto(url,wait_until="domcontentloaded")
+            page.wait_for_function("isStorageHydrated && selectedNode?.content==='added'",timeout=6000)
+            page.goto(f"http://127.0.0.1:{PORT}/?map=orig", wait_until="domcontentloaded")
+            page.wait_for_function("isStorageHydrated && activeMapId === 'orig'", timeout=5000)
+            assert page.evaluate("mapsManifest.length===3 && nodes[0].content==='keep'")
+            page.unroute("**/api/maps")
+            page.unroute("**/api/sync?meta=1")
+        run_case("New map link adds one independent tree and reopens without duplicates", inbox)
+
+        def note_links():
+            page.evaluate("""() => {
+                mapsManifest = ['map_1750000000000','map_1750000000001'].map(id => ({id,title:'牙贴面'}));
+                allMapsMemoryCache = Object.fromEntries(mapsManifest.map(m => [m.id, {
+                    nodes:[{id:'root',label:'总览',collapsed:true},{id:'step',parentId:'root',label:'材料',content:'保留'}],
+                    links:[{source:'root',target:'step'}],inkStrokes:[],flowStream:[]
+                }]));
+                loadMapData(mapsManifest[0].id);
+            }""")
+            url, other, card = page.evaluate("[mapUrl(activeMapId),mapUrl(mapsManifest[1].id),mapUrl(activeMapId,'step')]")
+            assert url != other and '2025-06-15' in url and '%' not in url, url
+            assert card != url and '/card/' in card
+            page.evaluate("""url => {
+                mapsManifest[0].title = '改名';
+                loadMapData(mapsManifest[1].id);
+                history.replaceState(null, '', url);
+            }""", card)
+            assert page.evaluate("openLinkedMap() && activeMapId===mapsManifest[0].id")
+            assert page.evaluate("selectedNode.id==='step' && editorActiveNodeId==='step' && !nodes[0].collapsed")
+            page.evaluate("history.replaceState(null,'','/note/unknown')")
+            assert page.evaluate("!openLinkedMap() && selectedNode.id==='step'")
+            page.evaluate("history.replaceState(null,'','/')")
+        run_case("Same titles, rename, card inside folded branch and unknown note", note_links)
+
+        def sync_threshold():
+            res = page.evaluate("""async () => {
+                const original = window.confirm;
+                const originalFetch = window.fetch;
+                const prompts = [];
+                const make = ids => ({mapsManifest:[{id:"s"}],activeMapId:"s",
+                    allMapsData:{s:{nodes:ids.map(id=>({id,label:id})),links:[]}}});
+                const ids = Array.from({length:30}, (_,i)=>'s'+i);
+                const local = make(ids);
+                mapsManifest=local.mapsManifest;
+                allMapsMemoryCache=local.allMapsData;
+                loadMapData("s");
+                window.confirm = msg => {prompts.push(msg);return false;};
+                const remote = make(ids.slice(10).concat(ids.map(x=>"new"+x)));
+                window.fetch = async () => Response.json(remote);
+                try {
+                    const pulled=await pullFromCloudSync(false);
+                    return [pulled,prompts.length,nodes.length,nodes[0].id];
+                } finally { window.confirm=original; window.fetch=originalFetch; }
+            }""")
+            assert res == [False,1,30,"s0"], res
+        run_case("Pull asks before losing ten originals despite net growth", sync_threshold)
+
+        def reviewed_sync():
+            res = page.evaluate("""async () => {
+                const originalFetch = window.fetch, originalConfirm = window.confirm;
+                const submitted = [];
+                const decision = {error:"CLOUD_SHRINK_PROTECTED", existingNodes:40, incomingNodes:30,
+                                  removedNodes:10,addedNodes:0,confirmation:"only-this-snapshot"};
+                let asked = 0;
+                window.confirm = () => {asked++; return true;};
+                window.fetch = async (url,init) => {
+                    if (init?.method !== "POST") return Response.json({});
+                    submitted.push(JSON.parse(init.body));
+                    if (submitted.length===1) {
+                        nodes[0].label="later edit";
+                        return Response.json(decision,{status:409});
+                    }
+                    return Response.json({success:true});
+                };
+                try {
+                    const ok = await pushToCloudSync(false);
+                    const reviewed = submitted[1];
+                    const token = reviewed.confirmation;
+                    delete reviewed.confirmation;
+                    return [ok, asked, submitted.length, token, JSON.stringify(reviewed)===JSON.stringify(submitted[0])];
+                } finally { window.fetch=originalFetch;window.confirm=originalConfirm; }
+            }""")
+            assert res == [True,1,2,"only-this-snapshot",True], res
+        run_case("Confirmation retries only the reviewed snapshot, not subsequent edits", reviewed_sync)
+
+        def ink_and_retry():
+            result = page.evaluate("""async () => {
+                const send = window.fetch;
+                const originalConfirm = window.confirm;
+                const calls = [];
+                clearTimeout(ghSyncTimer);
+                ghSyncTimer=null;
+                syncBatchStart=null;
+                retryAfter=0;
+                try {
+                    window.fetch = async (url,init) => {
+                        if(init?.method !== 'POST') return Response.json({});
+                        calls.push(JSON.parse(init.body));
+                        if(calls.length===1) throw new TypeError('offline');
+                        return Response.json({ok:true});
+                    };
+                    isInkDrawMode = true;
+                    const inkBlocked = localSyncBusy();
+                    isInkDrawMode = false;
+                    await pushToCloudSync(true);
+                    const dirty = localStorage.getItem("flownotes_pending_cf");
+                    window.dispatchEvent(new Event("online"));
+                    await new Promise(r=>setTimeout(r,100));
+                    return [inkBlocked,!!dirty,calls.length,localStorage.getItem("flownotes_pending_cf")];
+                } finally {window.fetch=send;window.confirm=originalConfirm;isInkDrawMode=false;}
+            }""")
+            assert result == [True,True,2,None], result
+        run_case("Drawing blocks background pulls and online resumes an interrupted push", ink_and_retry)
+
+        def sync_clock():
+            res = page.evaluate("""() => {
+                const previous = window.setTimeout, clear = window.clearTimeout, now = Date.now;
+                clear(ghSyncTimer);
+                ghSyncTimer = null;
+                let time = 100000, deadline;
+                window.setTimeout = (fn,delay) => { deadline=time+delay; return 777; };
+                window.clearTimeout = () => {};
+                Date.now = () => time;
+                try {
+                    triggerAutoGhSync();
+                    const first = deadline;
+                    for(let i=0;i<19;i++){ time+=500; triggerAutoGhSync(); }
+                    return [first,deadline];
+                } finally {
+                    ghSyncTimer=null;
+                    window.setTimeout=previous;window.clearTimeout=clear;Date.now=now;
+                }
+            }""")
+            assert res[0] <= 102000 and res[1] <= 110000, res
+        run_case("Edits sync after a pause and cannot defer the batch beyond 10s", sync_clock)
+
+        def single_map_patch():
+            details = page.evaluate("""async () => {
+                const data = {mapsManifest:[{id:"a"},{id:"b"}],activeMapId:"a",allMapsData:{
+                    a:{nodes:[{id:"1",content:"first"}]}, b:{nodes:[{id:"1",content:"private"}]}
+                }};
+                const baseline = await mapSync.fingerprints(data);
+                data.allMapsData.a.nodes[0].content = "changed";
+                const {delta} = await mapSync.prepare(data, {stamp:1, local:baseline, remote:baseline});
+                return [delta.changes.map(c=>c.id),JSON.stringify(delta).includes("private")];
+            }""")
+            assert details == [["a"],False], details
+        run_case("Editing A transmits no content from B", single_map_patch)
+        def graph_download():
+            result = page.evaluate("""async () => {
+                const oldFetch = window.fetch;
+                const a = {id:"local_a", title:"A"}, b = {id:"cloud_b", title:"B"};
+                const item = label => ({nodes:[{id:"card",label,content:label,x:42,y:42}],
+                    links:[],flowStream:[],inkStrokes:[]});
+                const initial = {mapsManifest:[a,b],activeMapId:a.id,updatedAtMs:1,
+                    allMapsData:{local_a:item("before"),cloud_b:item("old")}};
+                clearTimeout(ghSyncTimer);
+                ghSyncTimer=syncBatchStart=null;
+                localStorage.removeItem(PENDING_CLOUD);
+                applyParsedBackupData(initial);
+                graphMode = true;
+                graphBase = await mapSync.baseline(initial);
+                const doc = {meta:b,data:item("after")};
+                const maps = {...graphBase.remote.maps, cloud_b:await mapSync.digest(doc)};
+                const packet = {protocol:"graphs-v1",activeMapId:b.id,updatedAtMs:2,
+                    remote:{maps,shared:graphBase.remote.shared},docs:{cloud_b:doc}};
+                const priorSelection=selectedNode;
+                const priorHistory=historyStack;
+                let sent;
+                window.fetch=async (url,opts) => {
+                    if (opts?.method==="POST") {
+                        sent=JSON.parse(opts.body);
+                        return Response.json(packet);
+                    }
+                    return Response.json({});
+                };
+                try {
+                    const ok=await pullFromCloudSync(true);
+                    return [ok,sent.protocol,activeMapId,priorSelection===selectedNode,priorHistory===historyStack,
+                        allMapsMemoryCache.cloud_b.nodes[0].content, nodes[0].content];
+                } finally {window.fetch=oldFetch;}
+            }""")
+            assert result == [True,"graph-read-v1","local_a",True,True,"after","before"], result
+        run_case("Receiving B does not reset the active A editor or its undo history", graph_download)
+        def view_is_not_edit():
+            result = page.evaluate("""async () => {
+                const previous = window.fetch;
+                let sent;
+                const data = {protocol:"graphs-v1",updatedAtMs:5,exists:true,
+                    mapsManifest:[{id:"a",title:"A"},{id:"b",title:"B"}],activeMapId:"a",
+                    allMapsData:{a:{nodes:[{id:"n",content:"a",label:"A"}],links:[],flowStream:[],inkStrokes:[]},
+                                 b:{nodes:[{id:"n",content:"b",label:"B"}],links:[],flowStream:[],inkStrokes:[]}}};
+                window.fetch=async (url,opts)=>{
+                    if(opts?.method==="POST") {
+                        sent=JSON.parse(opts.body);
+                        return Response.json({error:'GRAPH_VERSION_CONFLICT'},{status:409});
+                    }
+                    return Response.json(data);
+                };
+                try {
+                    if(!await pullFromCloudSync(false)) throw Error("initial pull failed");
+                    switchActiveMap("b");
+                    switchActiveMap("a");
+                    nodes[0].content="my A";
+                    await pushToCloudSync(true);
+                    return sent.changes.map(c=>c.id);
+                } finally { window.fetch=previous; }
+            }""")
+            assert result == ["a"], result
+        run_case("A round trip through B without editing B only sends changes in A", view_is_not_edit)
+        def delete_sync():
+            res=page.evaluate("""() => {
+                const previous=window.confirm;
+                window.confirm=()=>true;
+                try {
+                    clearTimeout(ghSyncTimer);
+                    ghSyncTimer=null;
+                    deleteMap("a");
+                    return [activeMapId, mapsManifest.length, !!allMapsMemoryCache.a,
+                            localStorage.getItem("flownotes_map_data_a")!==null,
+                            getFullBackupPayload().allMapsData.b.nodes[0].content];
+                } finally { window.confirm=previous; }
+            }""")
+            assert res == ["b",1,False,False,"b"], res
+        run_case("Deleting the active graph does not save it back into the local cache",delete_sync)
+        def small_sync():
+            page.set_viewport_size({"width":390,"height":844})
+            page.locator("#btnTopSync").click()
+            for w,h in [(390,844),(320,568),(844,390)]:
+                page.set_viewport_size({"width":w,"height":h})
+                for selector in ("#closeGhModalBtn","#closeGhModalBtn2"):
+                    box=page.locator(selector).bounding_box()
+                    assert 0<=box["y"] and box["y"]+box["height"]<=h, (selector,box)
+                body=page.locator("#ghSyncModal .modal-body")
+                assert body.evaluate("e=>e.scrollWidth<=e.clientWidth+1")
+                page.locator("#btnDownloadFullBackupNow").scroll_into_view_if_needed()
+            page.locator("#closeGhModalBtn").click()
+            assert not page.locator("#ghSyncModal").is_visible()
+        run_case("Phone sync panel scrolls between visible close controls",small_sync)
         browser.close()
 
     httpd.shutdown()

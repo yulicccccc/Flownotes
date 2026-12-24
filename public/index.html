@@ -8,12 +8,12 @@
     <meta name="theme-color" content="#f8fafc">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-    <link rel="manifest" href="manifest.json">
+    <link rel="manifest" href="/manifest.json">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Outfit:wght@400;600;700;800&family=Fira+Code:wght@400;500&display=swap" rel="stylesheet">
     <script src="https://d3js.org/d3.v7.min.js"></script>
-    <link rel="stylesheet" href="index.css?v=3.9.11">
+    <link rel="stylesheet" href="/index.css?v=3.9.11">
     <script>
         try {
             const savedTheme = localStorage.getItem("flownotes_theme") || "light";
@@ -107,7 +107,7 @@
             </button>
 
             <!-- 顶部常驻唯一云同步胶囊 (v3.5.9 统一步骤：对标 Image 2 黄金右上角，单点触发) -->
-            <button class="nav-sync-pill" id="btnTopSync" title="点击立即同步至 GitHub 私有 Gist，或配置云端备份">
+            <button class="nav-sync-pill" id="btnTopSync" title="同步与备份">
                 <span class="sync-pill-text" id="syncPillText">☁️ 云同步</span>
             </button>
 
@@ -621,61 +621,46 @@
     </div>
 
     <!-- 云端全量双向同步中心 Modal (v3.8.0 跨设备免配置极速云同步套件) -->
-    <div class="modal-overlay" id="ghSyncModal">
+    <div class="modal-overlay" id="ghSyncModal" role="dialog" aria-modal="true" aria-labelledby="syncHeading">
         <div class="modal-card modal-lg">
             <div class="modal-header">
-                <h3>☁️ FlowNotes 跨设备云同步中心</h3>
-                <button class="btn-close-modal" id="closeGhModalBtn">×</button>
+                <h3 id="syncHeading">同步与备份</h3>
+                <button class="btn-close-modal" id="closeGhModalBtn" aria-label="关闭同步窗口">×</button>
             </div>
             <div class="modal-body">
-                <!-- 模块一：Cloudflare 零配置极速云同步 (推荐 · 跨设备秒连) -->
-                <div class="cloud-sync-card" style="background:rgba(56, 189, 248, 0.08); border:1px solid rgba(56, 189, 248, 0.28); border-radius:12px; padding:16px; margin-bottom:16px;">
-                    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
-                        <h4 style="margin:0; font-size:15px; color:#38bdf8; display:flex; align-items:center; gap:6px;">
-                            <span>⚡ 1. Cloudflare 极速云同步 (免配置 · 电脑 ↔ iPad 实时互通)</span>
-                        </h4>
-                        <span id="cloudflareSyncBadge" style="font-size:11px; background:#0284c7; color:#fff; padding:2px 8px; border-radius:10px; font-weight:600;">已就绪</span>
+                <section class="sync-block">
+                    <div class="sync-row"><h4>当前图谱</h4><span id="inboxConnection"></span></div>
+                    <strong id="linkedMapName"></strong>
+                    <div class="sync-buttons">
+                        <button class="btn btn-secondary" id="copyMapUrl">复制图谱链接</button>
+                        <button class="btn btn-secondary" id="copyCardUrl">复制卡片链接</button>
                     </div>
-                    <p style="font-size:13px; color:var(--text-secondary); line-height:1.5; margin:0 0 12px 0;">
-                        基于 Cloudflare 全球边缘通道，<b>完全免输入 GitHub Token</b>。电脑上一键推送，iPad 上一键拉取，瞬间互通全部图谱、笔记本、番茄证据与卡片！
-                    </p>
-                    <div id="cloudflareSyncStatus" style="font-size:12.5px; background:rgba(0,0,0,0.22); padding:10px 14px; border-radius:8px; margin-bottom:14px; border:1px solid rgba(255,255,255,0.06); display:flex; justify-content:space-between; align-items:center;">
-                        <span>云端状态：<b id="cfCloudStatusText">检测中...</b></span>
-                        <small id="cfCloudTimeText" style="color:var(--text-muted);"></small>
+                    <p>链接可在已同步这张图的设备上打开。</p>
+                </section>
+                <section class="sync-block">
+                    <div class="sync-row"><h4>Cloudflare 云同步</h4><span id="cloudflareSyncBadge">检测中</span></div>
+                    <div id="cloudflareSyncStatus" role="status">
+                        <span id="cfCloudStatusText">正在读取云端状态…</span>
+                        <small id="cfCloudTimeText"></small>
                     </div>
-                    <div style="display:flex; gap:10px; flex-wrap:wrap;">
-                        <button class="btn btn-primary" id="btnCloudPush" style="flex:1; min-width:180px; padding:10px 14px; font-weight:600; display:flex; align-items:center; justify-content:center; gap:6px;">
-                            <span>🚀 电脑端：一键推送到云端</span>
-                        </button>
-                        <button class="btn btn-success" id="btnCloudPull" style="flex:1; min-width:180px; padding:10px 14px; font-weight:600; background:#10b981; border-color:#059669; color:#fff; display:flex; align-items:center; justify-content:center; gap:6px;">
-                            <span>📥 iPad端：一键从云端拉取</span>
-                        </button>
+                    <p id="syncGuidance"></p>
+                    <div class="sync-buttons">
+                        <button class="btn btn-primary" id="btnCloudPush">推送本机修改</button>
+                        <button class="btn btn-secondary" id="btnCloudPull">拉取完整备份</button>
                     </div>
-                </div>
-
-                <!-- 模块 1.5：🕰️ 备份时光机 & 防丢历史版本库 (v4.1.0) -->
-                <div class="cloud-sync-card" style="background:rgba(16, 185, 129, 0.06); border:1px solid rgba(16, 185, 129, 0.28); border-radius:12px; padding:14px 16px; margin-bottom:16px;">
-                    <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:8px;">
-                        <h4 style="margin:0; font-size:14px; color:#10b981; display:flex; align-items:center; gap:6px;">
-                            <span>🕰️ 备份时光机 &amp; 防丢历史版本库 (云端 15 版本 + 历史峰值 + 本机快照)</span>
-                        </h4>
-                        <div style="display:flex; gap:6px; flex-wrap:wrap;">
-                            <button type="button" class="btn btn-secondary btn-sm" id="btnRefreshBackupHistory" style="font-size:11.5px; padding:4px 10px;">🔄 刷新版本库</button>
-                            <button type="button" class="btn btn-primary btn-sm" id="btnDownloadFullBackupNow" style="font-size:11.5px; padding:4px 10px;">⬇️ 立即导出全量 JSON 备份</button>
-                        </div>
+                </section>
+                <section class="sync-block">
+                    <div class="sync-row">
+                        <h4>备份时光机</h4>
+                        <button type="button" class="btn btn-secondary" id="btnRefreshBackupHistory">刷新</button>
                     </div>
-                    <p style="font-size:12px; color:var(--text-secondary); margin:0 0 10px 0; line-height:1.45;">
-                        每次云端写入前自动留档快照，并永久锁定卡片数<b>历史峰值</b>；本机 IndexedDB 同步保留最近 10 个本地快照，支持一键回滚或下载 JSON 备份。
-                    </p>
-                    <div id="backupTimeMachineList" style="max-height:210px; overflow-y:auto; display:flex; flex-direction:column; gap:6px; padding-right:2px;">
-                        <div style="font-size:12px; color:var(--text-muted); padding:10px; text-align:center;">正在扫描云端与本机历史快照...</div>
-                    </div>
-                </div>
-
-                <!-- 模块二：GitHub Gist 永久防误删归档 (可选高级备份) -->
+                    <p>恢复历史版本会替换本机的全部图谱。建议先下载当前备份。</p>
+                    <button type="button" class="btn btn-secondary" id="btnDownloadFullBackupNow">下载完整备份（JSON）</button>
+                    <div id="backupTimeMachineList">正在读取历史版本…</div>
+                </section>
                 <details style="border:1px solid rgba(255,255,255,0.1); border-radius:10px; padding:12px;">
                     <summary style="font-size:13px; font-weight:600; color:var(--text-secondary); cursor:pointer;">
-                        <span>🐙 2. GitHub Gist 永久版本回溯与 Git 备份 (高级可选)</span>
+                        <span>GitHub Gist 备份（可选）</span>
                     </summary>
                     <p style="font-size:12px; color:var(--text-muted); margin:8px 0 10px 0;">
                         可将全量笔记同步至 GitHub 私有 Gist，每次同步产生 Commit 记录，适合需要 Git 历史版本的用户。
@@ -706,7 +691,7 @@
                 </details>
             </div>
             <div class="modal-footer" style="justify-content:flex-end;">
-                <button class="btn btn-secondary" id="closeGhModalBtn2">完成并关闭</button>
+                <button class="btn btn-secondary" id="closeGhModalBtn2">完成</button>
             </div>
         </div>
     </div>
@@ -942,6 +927,8 @@
 
     <div class="toast" id="toast">保存成功</div>
 
-    <script src="app.js?v=3.9.11"></script>
+    <script src="/map-sync.js"></script>
+    <script src="/sync-policy.js"></script>
+    <script src="/app.js?v=3.9.11"></script>
 </body>
 </html>

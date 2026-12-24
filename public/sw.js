@@ -2,8 +2,10 @@ const CACHE_NAME = "flownotes-cache-v4.1.0";
 const CORE_ASSETS = [
   "/",
   "/index.html",
-  "/index.css?v=3.9.6",
-  "/app.js?v=3.9.6",
+  "/index.css?v=3.9.11",
+  "/map-sync.js",
+  "/sync-policy.js",
+  "/app.js?v=3.9.11",
   "/manifest.json",
   "/1.excalidraw",
   "/fonts/TsangerXuanSanM-W03.ttf",

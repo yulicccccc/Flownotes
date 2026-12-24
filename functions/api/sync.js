@@ -1,3 +1,5 @@
+import {graphSync} from '../../lib/graph-store.js';
+import '../../public/sync-policy.js';
 /**
  * FlowNotes v4.1.0 — Ironclad Cloud Backup Vault & Anti-Wipe Sync API
  * Deployed as Cloudflare Pages Function at /api/sync
@@ -72,6 +74,7 @@ export async function onRequestOptions() {
 }
 
 export async function onRequestPost({ request, env }) {
+  if (env?.PER_MAP_SYNC === "1") return graphSync(request,env,true);
   try {
     const payload = await request.json();
     if (!payload || (!payload.mapsManifest && !payload.nodes && !payload.allMapsData)) {
@@ -81,10 +84,11 @@ export async function onRequestPost({ request, env }) {
       });
     }
 
-    const forceOverwrite = !!payload.forceOverwrite;
-    if ('forceOverwrite' in payload) {
-      delete payload.forceOverwrite;
-    }
+    const base = payload.baseUpdatedAtMs;
+    delete payload.baseUpdatedAtMs;
+    const approved = payload.confirmation;
+    delete payload.confirmation;
+    delete payload.forceOverwrite;
 
     const updatedAtMs = payload.updatedAtMs || Date.now();
     payload.updatedAtMs = updatedAtMs;
@@ -104,36 +108,39 @@ export async function onRequestPost({ request, env }) {
       existingMeta = memoryBackupStore.meta;
     }
 
+    const existingParsed = safeJsonParse(existingBackupStr);
     if (existingBackupStr) {
-      const existingParsed = safeJsonParse(existingBackupStr);
-      if (existingParsed) {
-        const computedExisting = computePayloadStats(existingParsed);
-        existingMeta = {
-          ...(existingMeta || {}),
-          exists: true,
-          updatedAtMs: existingMeta?.updatedAtMs || existingParsed.updatedAtMs || Date.now(),
-          totalNodes: Math.max(computedExisting.totalNodes, existingMeta?.totalNodes || 0),
-          totalMaps: Math.max(computedExisting.totalMaps, existingMeta?.totalMaps || 0),
-          clientSource: existingMeta?.clientSource || existingParsed.clientSource || 'web'
-        };
-      }
+      if (!existingParsed) return Response.json({error:'UNREADABLE_BACKUP'}, {status:503});
+      const computedExisting = computePayloadStats(existingParsed);
+      existingMeta = {
+        ...(existingMeta || {}),
+        exists: true,
+        updatedAtMs: existingMeta?.updatedAtMs || existingParsed.updatedAtMs || Date.now(),
+        totalNodes: Math.max(computedExisting.totalNodes, existingMeta?.totalNodes || 0),
+        totalMaps: Math.max(computedExisting.totalMaps, existingMeta?.totalMaps || 0),
+        clientSource: existingMeta?.clientSource || existingParsed.clientSource || 'web'
+      };
+    }
+    if (base !== undefined && Number(base) !== Number(existingMeta?.updatedAtMs || 0)) {
+      return new Response(JSON.stringify({error:'STALE_CLOUD_VERSION'}), {status:409,headers:CORS_HEADERS});
     }
 
-    // 2. 服务端防误删 / 卡片差大于 10 或骤降 >50% 熔断器 (HTTP 409 Conflict)
-    const existingNodes = existingMeta ? (existingMeta.totalNodes || 0) : 0;
-    const nodeDiff = existingNodes - incomingTotalNodes;
-    const isLargeDrop = nodeDiff > 10 || (existingNodes >= 8 && incomingTotalNodes < existingNodes * 0.5);
-    if (isLargeDrop && !forceOverwrite) {
-      return new Response(JSON.stringify({
-        error: 'CLOUD_SHRINK_PROTECTED',
-        existingNodes,
-        incomingNodes: incomingTotalNodes,
-        diff: nodeDiff,
-        message: `云端防误删熔断：云端已有 ${existingNodes} 张卡片，本次仅有 ${incomingTotalNodes} 张（减少 ${nodeDiff} 张，超过 10 张安全阈值），已拦截自动覆盖`
-      }), {
-        status: 409,
-        headers: CORS_HEADERS
-      });
+    // Confirmation applies only to the exact previously reviewed pair of snapshots.
+    const existingNodes = existingMeta?.totalNodes || 0;
+    const loss = globalThis.flowNotesLoss(existingParsed || {}, payload);
+    const removedNodes = Math.max(loss.removed, existingNodes - incomingTotalNodes);
+    if (loss.protected || removedNodes >= 10 ||
+        (existingNodes >= 8 && incomingTotalNodes < existingNodes / 2)) {
+      const pair = JSON.stringify([existingBackupStr, payload]);
+      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(pair));
+      const confirmation = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2,'0')).join('');
+      if (approved !== confirmation) {
+        return new Response(JSON.stringify({
+          error:'CLOUD_SHRINK_PROTECTED', existingNodes, incomingNodes:incomingTotalNodes,
+          removedNodes, addedNodes:loss.added, diff:existingNodes - incomingTotalNodes, confirmation,
+          message:`本次同步将移除 ${removedNodes} 张原有卡片，需确认后继续`
+        }), {status:409, headers:CORS_HEADERS});
+      }
     }
 
     // 3. 覆盖前自动将旧版归档进滚动历史快照 (最多保留 15 个历史版本)
@@ -241,6 +248,10 @@ export async function onRequestPost({ request, env }) {
 }
 
 export async function onRequestGet({ request, env }) {
+  if (env?.PER_MAP_SYNC === "1") {
+    const response = await graphSync(request,env,false);
+    if (response) return response; // Legacy history remains readable.
+  }
   try {
     const url = new URL(request.url);
     const metaOnly = url.searchParams.get('meta') === '1';
