@@ -629,6 +629,7 @@ function openLinkedMap(id) {
         return false;
     }
     if (hasPendingMapEdits()) flushPendingSave();
+    const finishView = observeMapView(id);
     loadMapData(id);
     if (card) {
         const byId = new Map(nodes.map(n => [n.id, n]));
@@ -646,6 +647,7 @@ function openLinkedMap(id) {
     renderAll();
     updateCurrentMapBadge();
     renderOrganizerUI();
+    finishView();
     if (card) focusOnNode(card);
     else requestAnimationFrame(() => {
         if (activeMapId === id) fitCanvasToAllNodes();
@@ -717,7 +719,7 @@ async function pollInbox() {
         // Use live objects so a local undo or a newly drawn stroke is retained.
         allMapsMemoryCache[activeMapId] = {nodes, links, inkStrokes, flowStream};
         if (!appendInboxTree(session.id, tree, true)) return;
-        saveGraphToStorage(true, false);
+        saveGraphToStorage(true, graphMode === true);
         updateD3Graph();
         renderPositions();
         showToast(`已收到 ${nodes.length - previousCount} 张新卡片，放在画布下方`);
@@ -7238,6 +7240,56 @@ async function pushToCloudSync(silent = false) {
     finally { cloudPushBusy = false; }
 }
 
+const GRAPH_BASE = "flownotes_graph_base_v1";
+let graphMode = null;
+let graphBase = null;
+
+let pendingView = Promise.resolve();
+
+// Fingerprint immediately on either side of rendering. Only advance the local
+// comparison point if the original document was clean before opening it.
+function observeMapView(id) {
+    const base = graphBase;
+    const meta = mapsManifest.find(m => m.id === id);
+    const cached = allMapsMemoryCache[id];
+    if (!graphMode || !base?.local.maps[id] || !meta || !cached?.nodes) return () => {};
+    const before = mapSync.fingerprint(meta,cached);
+    return () => {
+        const after = mapSync.fingerprint(meta,{nodes,links:cleanLinks(),flowStream,inkStrokes});
+        pendingView = Promise.all([pendingView,before,after]).then(([,previous,rendered]) => {
+            if (graphBase !== base || base.local.maps[id] !== previous) return;
+            base.local.maps[id] = rendered;
+            safeLocalStorageSet(GRAPH_BASE,JSON.stringify(base));
+        }).catch(() => {}); // On failure retain the stricter, earlier comparison.
+    };
+}
+
+async function prepareGraphSync(payload) {
+    await pendingView;
+    if (graphMode === null) {
+        const response = await fetch("/api/sync?meta=1", {cache:"no-store"});
+        if (!response.ok) throw Error("无法确认云端存储模式");
+        graphMode = (await response.json()).protocol === "graphs-v1";
+    }
+    if (!graphMode) return null;
+    if (!graphBase) {
+        const stored = JSON.parse(localStorage.getItem(GRAPH_BASE) || "null");
+        const known = Number(localStorage.getItem("flownotes_last_cf_sync_ts") || 0);
+        if (stored && stored.stamp === known) graphBase = stored;
+        else {
+            const response = await fetch("/api/sync", {cache:"no-store"});
+            if (!response.ok) throw Error("无法读取图谱版本");
+            const initial = await response.json();
+            if (initial.protocol !== "graphs-v1" || initial.updatedAtMs !== known) {
+                retryAfter = Infinity;
+                throw Error("首次分图同步前请核对云端和本机版本");
+            }
+            if (initial.exists) graphBase = await mapSync.baseline(initial);
+        }
+    }
+    return mapSync.prepare(payload,graphBase);
+}
+
 async function sendCloudSnapshot(silent) {
     // 绝对防覆写防线：启动未完成或当前仅处于默认演示模板时，绝不静默向云端推送覆盖真实笔记
     if (silent && (!isStorageHydrated || isPlaceholderGraph())) {
@@ -7251,7 +7303,8 @@ async function sendCloudSnapshot(silent) {
     updateSyncStatusUI("busy", `🔄 正在推送到 Cloudflare 云端... (${totalCards}张卡片)`);
 
     try {
-        const body = JSON.stringify(payload);
+        const sent = await prepareGraphSync(JSON.parse(JSON.stringify(payload)));
+        const body = JSON.stringify(sent ? sent.delta : payload);
         const post = body => fetch("/api/sync", {
             method: "POST", headers: { "Content-Type": "application/json; charset=utf-8" }, body
         });
@@ -7278,14 +7331,18 @@ async function sendCloudSnapshot(silent) {
         }
         _lastPushShrinkPromptKey = "";
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        await res.json();
+        const result = await res.json();
+        if (sent) {
+            graphBase = mapSync.acknowledge(graphBase, sent, result);
+            safeLocalStorageSet(GRAPH_BASE, JSON.stringify(graphBase));
+        }
         retryAfter = 0;
         if (ghSyncTimer === null && localStorage.getItem(PENDING_CLOUD) === pendingStamp) {
             localStorage.removeItem(PENDING_CLOUD);
         }
         const nowStr = new Date().toLocaleTimeString('zh-CN', { hour12: false });
         localStorage.setItem("flownotes_last_cf_sync_time", nowStr);
-        localStorage.setItem("flownotes_last_cf_sync_ts", String(payload.updatedAtMs));
+        localStorage.setItem("flownotes_last_cf_sync_ts", String(sent ? graphBase.stamp : payload.updatedAtMs));
 
         updateSyncStatusUI("ok", `🟢 已同步云端 (${totalCards}卡片 | ${nowStr})`);
         refreshCfSyncModalStatus();
@@ -7297,6 +7354,10 @@ async function sendCloudSnapshot(silent) {
             showToast(`🚀 成功推送至云端并已生成快照保护！共 ${totalCards} 张卡片`);
         }
 
+        if (sent && graphBase.refresh) {
+            updateSyncStatusUI("ok", "已保存本次修改，空闲时接收其他图谱更新");
+            return true;
+        }
         // 如果用户也配置了 GitHub，后台顺带备份至 Gist
         if (localStorage.getItem("flownotes_gh_pat") && localStorage.getItem("flownotes_gh_gist_id")) {
             pushToGhGist(true).catch(() => {});
@@ -7319,16 +7380,18 @@ async function pullFromCloudSync(silent = false) {
 
 async function receiveCloudSnapshot(silent) {
     const startStamp = localStorage.getItem("flownotes_local_updated_ms");
-    updateSyncStatusUI("busy", "🔄 正在从 Cloudflare 云端拉取全量笔记...");
+    const partial = silent && graphMode && graphBase && !isPlaceholderGraph();
+    updateSyncStatusUI("busy", partial ? "正在接收变动的图谱…" : "正在拉取完整笔记…");
 
     try {
-        const res = await fetch("/api/sync?ts=" + Date.now(), {
-            cache: "no-store",
-            headers: { "Accept": "application/json" }
-        });
-
+        const request = partial ? {
+            method:"POST", headers:{"Content-Type":"application/json"},
+            body:JSON.stringify({protocol:"graph-read-v1",known:graphBase.remote.maps})
+        } : {cache:"no-store",headers:{Accept:"application/json"}};
+        const res = await fetch("/api/sync?ts=" + Date.now(),request);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = await res.json();
+        const packet = await res.json();
+        const data = partial ? mapSync.merge(getFullBackupPayload(),packet) : packet;
 
         if (!data || data.exists === false || (!data.mapsManifest && !data.nodes)) {
             updateSyncStatusUI("warn", "⚠️ 云端暂无备份", "请先在电脑端点击【一键推送到云端】");
@@ -7336,6 +7399,7 @@ async function receiveCloudSnapshot(silent) {
             return false;
         }
 
+        const incomingBase = data.protocol === "graphs-v1" ? await mapSync.baseline(data) : null;
         if (startStamp !== localStorage.getItem("flownotes_local_updated_ms") ||
             (silent && localSyncBusy())) {
             updateSyncStatusUI("warn", "本机仍在编辑，已暂停拉取");
@@ -7343,7 +7407,14 @@ async function receiveCloudSnapshot(silent) {
         }
         if (!confirmIncoming(data, silent, "Cloudflare")) return false;
         if (silent && data.mapsManifest?.some(m => m.id === activeMapId)) data.activeMapId = activeMapId;
-        applyParsedBackupData(data);
+        const keepView = partial && data.activeMapId === activeMapId && !packet.docs[activeMapId];
+        applyParsedBackupData(data, "", keepView);
+        // Loading older maps adds geometry, timestamps and normalized edges.
+        // Compare future edits against the rendered local model, but keep the
+        // original server revisions as preconditions for writes.
+        const rendered = incomingBase && mapSync.fingerprints(JSON.parse(JSON.stringify(getFullBackupPayload())));
+        graphMode = !!incomingBase;
+        graphBase = incomingBase;
         clearTimeout(ghSyncTimer);
         ghSyncTimer = syncBatchStart = null;
         localStorage.removeItem(PENDING_CLOUD);
@@ -7352,6 +7423,10 @@ async function receiveCloudSnapshot(silent) {
         const nowStr = new Date().toLocaleTimeString('zh-CN', { hour12: false });
         localStorage.setItem("flownotes_last_cf_sync_time", nowStr);
         localStorage.setItem("flownotes_last_cf_sync_ts", String(data.updatedAtMs || Date.now()));
+        if (graphMode) {
+            graphBase.local = await rendered;
+            safeLocalStorageSet(GRAPH_BASE, JSON.stringify(graphBase));
+        }
 
         updateSyncStatusUI("ok", `🟢 已同步云端 (${totalCards}卡片 | ${nowStr})`);
         refreshCfSyncModalStatus();
@@ -8006,7 +8081,7 @@ function loadDemoExcalidrawMap(sourceName = "1.pdf") {
 }
 
 // 统一解析并应用从 GitHub Gist 或本地 JSON 导入的备份数据
-function applyParsedBackupData(parsed, fileName = "") {
+function applyParsedBackupData(parsed, fileName = "", keepView = false) {
     if (!parsed) return;
     if (parsed.type === "excalidraw" || Array.isArray(parsed.elements)) {
         return importExcalidrawFile(parsed, fileName);
@@ -8024,6 +8099,14 @@ function applyParsedBackupData(parsed, fileName = "") {
         safeLocalStorageSet("flownotes_maps_manifest", JSON.stringify(mapsManifest));
 
         if (parsed.allMapsData) {
+            if (parsed.protocol === "graphs-v1") {
+                for (const id of Object.keys(allMapsMemoryCache)) {
+                    if (!Object.hasOwn(parsed.allMapsData,id)) {
+                        delete allMapsMemoryCache[id];
+                        localStorage.removeItem(`flownotes_map_data_${id}`);
+                    }
+                }
+            }
             Object.keys(parsed.allMapsData).forEach(mId => {
                 allMapsMemoryCache[mId] = parsed.allMapsData[mId];
                 safeLocalStorageSet(`flownotes_map_data_${mId}`, JSON.stringify(parsed.allMapsData[mId]));
@@ -8031,7 +8114,7 @@ function applyParsedBackupData(parsed, fileName = "") {
         }
 
         const targetActiveId = parsed.activeMapId || (mapsManifest[0] ? mapsManifest[0].id : "map_default");
-        loadMapData(targetActiveId);
+        if (!keepView) loadMapData(targetActiveId);
     } else if (parsed.nodes) {
         resetEditorBindingState();
         selectedLink = null;
@@ -8092,6 +8175,14 @@ function applyParsedBackupData(parsed, fileName = "") {
     FlowNotesIDB.set("flownotes_full_bundle", bundlePayload);
     recordLocalIdbSnapshot(bundlePayload, true);
 
+    if (keepView) {
+        updateCurrentMapBadge();
+        renderOrganizerUI();
+        return;
+    }
+    historyStack = [];
+    historyRedoStack = [];
+    pushHistory();
     if (layoutMode === "tree") tidyLayout();
     else updateD3Graph();
     renderPositions();
@@ -8156,6 +8247,7 @@ async function pullFromGhGist(silent = false) {
 
 // 跨设备开机/切回窗口自动云端新版本检测（实现手机/平板/办公电脑/家里电脑打开即最新）
 async function autoCheckCloudGist(silent = true) {
+    if (graphMode || localStorage.getItem(GRAPH_BASE)) return;
     const now = Date.now();
     if (now - lastCloudCheckMs < 20000) return; // 20秒冷却防频繁请求
     lastCloudCheckMs = now;
@@ -8206,7 +8298,9 @@ async function autoCheckCloudSync(silent = true) {
         const metaRes = await fetch("/api/sync?meta=1&ts=" + now, { cache: "no-store" });
         if (!metaRes.ok) return;
         const meta = await metaRes.json();
-        if (!meta || !meta.exists || !meta.totalNodes) return;
+        graphMode = meta?.protocol === "graphs-v1";
+        if (!meta?.exists || (!meta.totalNodes && !graphMode)) return;
+        if (graphMode && !graphBase) graphBase = JSON.parse(localStorage.getItem(GRAPH_BASE) || "null");
 
         const cloudStampMs = meta.updatedAtMs || 0;
         const lastKnownCfMs = parseInt(localStorage.getItem("flownotes_last_cf_sync_ts") || "0", 10);
@@ -8220,7 +8314,8 @@ async function autoCheckCloudSync(silent = true) {
         );
 
         // 如果本设备是初始状态、局部退化为默认模板，或者云端有新更新且本地无冲突修改：
-        if (isDefaultInitialState || isWipedOrDemoLocal || (cloudStampMs > lastKnownCfMs + 1000 && localUpdatedMs <= lastKnownCfMs + 1000)) {
+        const newer = graphMode ? cloudStampMs > lastKnownCfMs || graphBase?.refresh : cloudStampMs > lastKnownCfMs + 1000;
+        if (isDefaultInitialState || isWipedOrDemoLocal || (newer && localUpdatedMs <= lastKnownCfMs + 1000)) {
             console.log("[FlowNotes] 发现 Cloudflare 云端有更新备份，自动无感同步...");
             const ok = await pullFromCloudSync(true);
             if (ok) {
@@ -8757,6 +8852,7 @@ function movePageToSection(mapId) {
     expandedTreeNodes.add(targetSec.id);
     safeLocalStorageSet("flownotes_tree_expanded", JSON.stringify([...expandedTreeNodes]));
 
+    scheduleSaveGraph(false);
     updateCurrentMapBadge();
     renderOrganizerUI();
     showToast(`🚚 页面已成功移动至【${targetSec.title}】分区！`);
@@ -8780,6 +8876,7 @@ function switchActiveMap(mapId) {
 
     history.replaceState(null, "", mapUrl(mapId));
     // 加载新图谱（并重置图谱专属撤销历史栈，杜绝在图谱 B 按 Ctrl+Z 误还原图谱 A！）
+    const finishView = observeMapView(mapId);
     loadMapData(mapId);
     historyStack = [];
     historyRedoStack = [];
@@ -8792,6 +8889,7 @@ function switchActiveMap(mapId) {
     renderEditor();
     updateCurrentMapBadge();
     renderOrganizerUI();
+    finishView();
     showToast(`🔀 已切换至图谱 [[${mapsManifest.find(m => m.id === mapId)?.title || ''}]]`);
 }
 
@@ -8803,6 +8901,7 @@ function renameMap(mapId) {
         target.title = newTitle.trim();
         target.updatedAt = new Date().toLocaleTimeString('zh-CN', { hour12: false });
         safeLocalStorageSet("flownotes_maps_manifest", JSON.stringify(mapsManifest));
+        scheduleSaveGraph(false);
         updateCurrentMapBadge();
         renderOrganizerUI();
         showToast("✏️ 页面重命名成功");
@@ -8854,8 +8953,13 @@ function deleteMap(mapId) {
     const target = mapsManifest.find(m => m.id === mapId);
     if (!target) return;
 
+    if (!isStorageHydrated || mapsManifest.some(m => !Array.isArray(allMapsMemoryCache[m.id]?.nodes))) {
+        showToast("图谱尚未完整加载，已暂停删除");
+        return;
+    }
     if (!confirm(`确定要彻底删除思维沙盘 [[${target.title}]] 吗？此操作无法撤销。`)) return;
 
+    if (hasPendingMapEdits()) flushPendingSave();
     // 删除前强制留存一张本地时光机快照，防止手滑误删整张脑图
     if (typeof recordLocalIdbSnapshot === "function") {
         recordLocalIdbSnapshot(getFullBackupPayload(), true);
@@ -8867,10 +8971,21 @@ function deleteMap(mapId) {
     localStorage.removeItem(`flownotes_map_data_${mapId}`);
 
     if (activeMapId === mapId) {
-        switchActiveMap(mapsManifest[0].id);
-    } else {
-        renderOrganizerUI();
+        // The old graph is already archived. switchActiveMap would save it again.
+        if (saveDebounceTimer) clearTimeout(saveDebounceTimer);
+        saveDebounceTimer = localBatchStart = null;
+        pendingHistoryRecord = false;
+        resetEditorBindingState();
+        const next = mapsManifest[0].id;
+        history.replaceState(null, "", mapUrl(next));
+        loadMapData(next);
+        historyStack = [];
+        historyRedoStack = [];
+        pushHistory();
+        updateD3Graph();
+        renderAll();
     }
+    saveGraphToStorage(false);
     showToast("🗑️ 页面已成功删除");
 }
 

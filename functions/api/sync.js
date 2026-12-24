@@ -1,3 +1,4 @@
+import {graphSync} from '../../lib/graph-store.js';
 import '../../public/sync-policy.js';
 /**
  * FlowNotes v4.1.0 — Ironclad Cloud Backup Vault & Anti-Wipe Sync API
@@ -73,6 +74,7 @@ export async function onRequestOptions() {
 }
 
 export async function onRequestPost({ request, env }) {
+  if (env?.PER_MAP_SYNC === "1") return graphSync(request,env,true);
   try {
     const payload = await request.json();
     if (!payload || (!payload.mapsManifest && !payload.nodes && !payload.allMapsData)) {
@@ -246,6 +248,10 @@ export async function onRequestPost({ request, env }) {
 }
 
 export async function onRequestGet({ request, env }) {
+  if (env?.PER_MAP_SYNC === "1") {
+    const response = await graphSync(request,env,false);
+    if (response) return response; // Legacy history remains readable.
+  }
   try {
     const url = new URL(request.url);
     const metaOnly = url.searchParams.get('meta') === '1';
