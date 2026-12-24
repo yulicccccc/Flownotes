@@ -3,6 +3,7 @@ const CORE_ASSETS = [
   "/",
   "/index.html",
   "/index.css?v=3.9.11",
+  "/map-sync.js",
   "/sync-policy.js",
   "/app.js?v=3.9.11",
   "/manifest.json",

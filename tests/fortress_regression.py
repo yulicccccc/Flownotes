@@ -1195,6 +1195,95 @@ def run_all_tests():
             assert res[0] <= 102000 and res[1] <= 110000, res
         run_case("Edits sync after a pause and cannot defer the batch beyond 10s", sync_clock)
 
+        def single_map_patch():
+            details = page.evaluate("""async () => {
+                const data = {mapsManifest:[{id:"a"},{id:"b"}],activeMapId:"a",allMapsData:{
+                    a:{nodes:[{id:"1",content:"first"}]}, b:{nodes:[{id:"1",content:"private"}]}
+                }};
+                const baseline = await mapSync.fingerprints(data);
+                data.allMapsData.a.nodes[0].content = "changed";
+                const {delta} = await mapSync.prepare(data, {stamp:1, local:baseline, remote:baseline});
+                return [delta.changes.map(c=>c.id),JSON.stringify(delta).includes("private")];
+            }""")
+            assert details == [["a"],False], details
+        run_case("Editing A transmits no content from B", single_map_patch)
+        def graph_download():
+            result = page.evaluate("""async () => {
+                const oldFetch = window.fetch;
+                const a = {id:"local_a", title:"A"}, b = {id:"cloud_b", title:"B"};
+                const item = label => ({nodes:[{id:"card",label,content:label,x:42,y:42}],
+                    links:[],flowStream:[],inkStrokes:[]});
+                const initial = {mapsManifest:[a,b],activeMapId:a.id,updatedAtMs:1,
+                    allMapsData:{local_a:item("before"),cloud_b:item("old")}};
+                clearTimeout(ghSyncTimer);
+                ghSyncTimer=syncBatchStart=null;
+                localStorage.removeItem(PENDING_CLOUD);
+                applyParsedBackupData(initial);
+                graphMode = true;
+                graphBase = await mapSync.baseline(initial);
+                const doc = {meta:b,data:item("after")};
+                const maps = {...graphBase.remote.maps, cloud_b:await mapSync.digest(doc)};
+                const packet = {protocol:"graphs-v1",activeMapId:b.id,updatedAtMs:2,
+                    remote:{maps,shared:graphBase.remote.shared},docs:{cloud_b:doc}};
+                const priorSelection=selectedNode;
+                const priorHistory=historyStack;
+                let sent;
+                window.fetch=async (url,opts) => {
+                    if (opts?.method==="POST") {
+                        sent=JSON.parse(opts.body);
+                        return Response.json(packet);
+                    }
+                    return Response.json({});
+                };
+                try {
+                    const ok=await pullFromCloudSync(true);
+                    return [ok,sent.protocol,activeMapId,priorSelection===selectedNode,priorHistory===historyStack,
+                        allMapsMemoryCache.cloud_b.nodes[0].content, nodes[0].content];
+                } finally {window.fetch=oldFetch;}
+            }""")
+            assert result == [True,"graph-read-v1","local_a",True,True,"after","before"], result
+        run_case("Receiving B does not reset the active A editor or its undo history", graph_download)
+        def view_is_not_edit():
+            result = page.evaluate("""async () => {
+                const previous = window.fetch;
+                let sent;
+                const data = {protocol:"graphs-v1",updatedAtMs:5,exists:true,
+                    mapsManifest:[{id:"a",title:"A"},{id:"b",title:"B"}],activeMapId:"a",
+                    allMapsData:{a:{nodes:[{id:"n",content:"a",label:"A"}],links:[],flowStream:[],inkStrokes:[]},
+                                 b:{nodes:[{id:"n",content:"b",label:"B"}],links:[],flowStream:[],inkStrokes:[]}}};
+                window.fetch=async (url,opts)=>{
+                    if(opts?.method==="POST") {
+                        sent=JSON.parse(opts.body);
+                        return Response.json({error:'GRAPH_VERSION_CONFLICT'},{status:409});
+                    }
+                    return Response.json(data);
+                };
+                try {
+                    if(!await pullFromCloudSync(false)) throw Error("initial pull failed");
+                    switchActiveMap("b");
+                    switchActiveMap("a");
+                    nodes[0].content="my A";
+                    await pushToCloudSync(true);
+                    return sent.changes.map(c=>c.id);
+                } finally { window.fetch=previous; }
+            }""")
+            assert result == ["a"], result
+        run_case("A round trip through B without editing B only sends changes in A", view_is_not_edit)
+        def delete_sync():
+            res=page.evaluate("""() => {
+                const previous=window.confirm;
+                window.confirm=()=>true;
+                try {
+                    clearTimeout(ghSyncTimer);
+                    ghSyncTimer=null;
+                    deleteMap("a");
+                    return [activeMapId, mapsManifest.length, !!allMapsMemoryCache.a,
+                            localStorage.getItem("flownotes_map_data_a")!==null,
+                            getFullBackupPayload().allMapsData.b.nodes[0].content];
+                } finally { window.confirm=previous; }
+            }""")
+            assert res == ["b",1,False,False,"b"], res
+        run_case("Deleting the active graph does not save it back into the local cache",delete_sync)
         browser.close()
 
     httpd.shutdown()
